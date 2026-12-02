@@ -883,6 +883,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
     var switchSaid: ((String, Int, Bool, String) -> Void)?
     private var emaBps = 0.0, lastLoadAt = Date.distantPast, netAt = Date.distantPast, lastWait = 0
     private var pendingSwitch: (i: Int, at: Date)?
+    private var switchCount = 0
     private func loadTick() {
         let now = Date()
         let dt = lastLoadAt == .distantPast ? 0 : min(1.0, now.timeIntervalSince(lastLoadAt))
@@ -915,7 +916,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
     // the page asks for a lower stream of this episode: the same place, from its new address; it says whether it took
     func switchStream(index i: Int, url: String) {
         guard let m = mpv, !finished, i == m.playlistPos, url.hasPrefix("https://") || url.hasPrefix("http://") else { switchSaid?(job.n, i, false, "not now"); return }
-        pendingSwitch = (i, Date())
+        pendingSwitch = (i, Date()); switchCount += 1
         extAdded.remove(i); planner.forget(i); langsCheckedPos = -1   // (the language rules look at the new file again unless a fresh plan comes)
         bwSum = 0; bwN = 0; emaBps = 0; lastWait = 0; videoCodec = ""; startMs = -1
         stalls = 0; stallSecs = 0; stallSince = nil; stallNoted = false   // (the new stream counts its own stops)
@@ -1089,7 +1090,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
         if let since = stallSince { stallSecs += Date().timeIntervalSince(since); stallSince = nil }
         var result = PlayResult(n: job.n, i: m?.playlistPos ?? 0, p: sleepReset ? 0 : Int(m?.position ?? 0), d: Int(m?.duration ?? 0), e: error ? 1 : 0, sd: sd, sk: skipSecs, bw: bwN > 0 ? Int(bwSum / Double(bwN)) : 0, st: stalls, pa: pickedAudio, ps: pickedSub, nx: wantNext, an: changedAuto ? (autoplay ? 1 : 0) : nil, vb: changedBoost ? volBoost : nil, so: changedOpacity ? subOpacity : nil, sl: slowHeight, cm: Int((m?.maxBytes ?? 0) >> 20), cf: Int((m?.freeAtStart ?? 0) >> 30), ch: capHits, zz: sleepReset ? 1 : 0, wl: wrongLen ? 1 : 0, w: finishedIdx.sorted())
         result.ms = startMs; result.bs = Int(stallSecs.rounded()); result.vc = videoCodec; result.ac = audioCodec; result.fm = fileKind
-        result.fs = fileBytes; result.vh = videoHeight; result.rt = usedPC ? "home-pc" : "direct"
+        result.fs = fileBytes; result.vh = videoHeight; result.sw = switchCount; result.rt = usedPC ? "home-pc" : "direct"
         if wantNext > 0, let at = sleepAt { Self.carriedSleep = (at: at, handedAt: Date()) } else { Self.carriedSleep = nil }   // v1.0.71 (iOS)
         // v1.0.80 (iOS): PiP ends with the player; mpv is destroyed once no PiP frame is being taken from it
         if let p = pip { pip = nil; p.shutdown { m?.destroy() } } else { m?.destroy() }
