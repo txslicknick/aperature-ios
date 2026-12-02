@@ -104,7 +104,7 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
                 DispatchQueue.main.async { self?.web.evaluateJavaScript("window.__apRokuDone && window.__apRokuDone(\(json))", completionHandler: nil) }
             }
         case "download":
-            Downloads.shared.start(id: body["id"] as? String ?? "", url: body["url"] as? String ?? "", name: body["name"] as? String ?? "", auto: (body["auto"] as? Bool) == true)
+            Downloads.shared.start(id: body["id"] as? String ?? "", url: body["url"] as? String ?? "", name: body["name"] as? String ?? "", auto: (body["auto"] as? Bool) == true, key: body["key"] as? String)
         case "download-cancel":
             Downloads.shared.cancel(id: body["id"] as? String ?? "")
         case "download-delete":

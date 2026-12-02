@@ -7,6 +7,7 @@
 // One source body. Many apertures. No compulsory simultaneity.
 import Foundation
 import UIKit
+import CryptoKit
 
 final class Downloads: NSObject, URLSessionDownloadDelegate {
     static let shared = Downloads()
@@ -35,6 +36,7 @@ final class Downloads: NSObject, URLSessionDownloadDelegate {
     private var lastSent: [Int: Date] = [:]
     private var bg: UIBackgroundTaskIdentifier = .invalid
     private var autoIds: Set<String> = []     // v1.0.59: the page's own (download-ahead) downloads: held by DlGate
+    private var keyOf: [String: String] = [:]  // id -> the episode it is (an automatic download goes on where it was)
 
     override init() {
         super.init()
@@ -47,7 +49,24 @@ final class Downloads: NSObject, URLSessionDownloadDelegate {
 
     private func post(_ m: [String: Any]) { DispatchQueue.main.async { self.send?(m) } }
 
-    func start(id: String, url: String, name: String, auto: Bool = false) {
+    // v1.0.59: what an automatic download had when it was held back or dropped, kept for the next try (URLSession checks the file is
+    // still the same one and asks the server for the rest; if not, it starts from the start)
+    private static let resumeDir: URL = {
+        let d = dir.appendingPathComponent("resume", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
+    private static func resumeFile(_ key: String) -> URL {
+        let h = Insecure.SHA1.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined().prefix(24)
+        return resumeDir.appendingPathComponent(h + ".data")
+    }
+    private func saveResume(_ key: String?, _ data: Data?) {
+        guard let key, !key.isEmpty, let data, !data.isEmpty else { return }
+        try? data.write(to: Downloads.resumeFile(key), options: .atomic)
+    }
+    private func dropResume(_ key: String?) { if let key, !key.isEmpty { try? FileManager.default.removeItem(at: Downloads.resumeFile(key)) } }
+
+    func start(id: String, url: String, name: String, auto: Bool = false, key: String? = nil) {
         if auto && !DlGate.shared.ok { post(["id": id, "cancelled": true, "paused": DlGate.shared.why]); return }
         guard Downloads.validId(id), let u = URL(string: url), let sch = u.scheme?.lowercased(), sch == "http" || sch == "https" else {
             post(["id": id, "error": "That stream can't be saved."]); return
@@ -55,20 +74,26 @@ final class Downloads: NSObject, URLSessionDownloadDelegate {
         var ext = (name as NSString).pathExtension.lowercased()
         if ext.isEmpty || ext.count > 5 || ext.range(of: "^[a-z0-9]+$", options: .regularExpression) == nil { ext = u.pathExtension.lowercased() }
         if ext.isEmpty || ext.count > 5 || ext.range(of: "^[a-z0-9]+$", options: .regularExpression) == nil { ext = "mkv" }
-        let t = session.downloadTask(with: u)
-        lock.lock(); byId[id] = t; byTask[t.taskIdentifier] = (id, ext); if auto { autoIds.insert(id) }; lock.unlock()
+        // (an automatic one goes on from what it had, when there is something and it's less than 3 days old)
+        var t = session.downloadTask(with: u)
+        if auto, let key, !key.isEmpty, let f = try? Downloads.resumeFile(key).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+           Date().timeIntervalSince(f) < 3 * 86400, let data = try? Data(contentsOf: Downloads.resumeFile(key)), !data.isEmpty {
+            t = session.downloadTask(withResumeData: data)
+        }
+        lock.lock(); byId[id] = t; byTask[t.taskIdentifier] = (id, ext); if auto { autoIds.insert(id) }; if auto, let key, !key.isEmpty { keyOf[id] = key }; lock.unlock()
         holdBackground()
         t.resume()
     }
 
     // the gate closed (mobile data, low battery, Low Power Mode): the automatic ones stop; the page starts them again when it opens
     func pauseAuto() {
-        lock.lock(); let ids = autoIds.compactMap { byId[$0] }; lock.unlock()
-        ids.forEach { $0.cancel() }
+        lock.lock(); let ids = autoIds.compactMap { id in byId[id].map { (id, $0) } }; let keys = keyOf; lock.unlock()
+        for (id, t) in ids { let key = keys[id]; t.cancel(byProducingResumeData: { [weak self] data in self?.saveResume(key, data) }) }
     }
 
     func cancel(id: String) {
-        lock.lock(); let t = byId[id]; lock.unlock()
+        lock.lock(); let t = byId[id]; let key = keyOf[id]; lock.unlock()
+        dropResume(key)   // (you stopped it: nothing is kept)
         t?.cancel()
     }
 
@@ -106,7 +131,7 @@ final class Downloads: NSObject, URLSessionDownloadDelegate {
     private func finish(_ task: URLSessionTask, _ msg: [String: Any]) {
         lock.lock()
         let first = reported.insert(task.taskIdentifier).inserted
-        if let e = byTask[task.taskIdentifier] { byId[e.id] = nil; autoIds.remove(e.id) }
+        if let e = byTask[task.taskIdentifier] { byId[e.id] = nil; autoIds.remove(e.id); keyOf[e.id] = nil }
         let none = byId.isEmpty
         lock.unlock()
         if first { post(msg) }
@@ -145,6 +170,8 @@ final class Downloads: NSObject, URLSessionDownloadDelegate {
             try? FileManager.default.removeItem(at: dest)
             finish(downloadTask, ["id": e.id, "error": "The download was cut off. Try again."]); return
         }
+        lock.lock(); let doneKey = keyOf[e.id]; lock.unlock()
+        dropResume(doneKey)
         finish(downloadTask, ["id": e.id, "done": true, "size": size, "ext": e.ext])
     }
 
@@ -152,6 +179,10 @@ final class Downloads: NSObject, URLSessionDownloadDelegate {
         lock.lock(); let e = byTask[task.taskIdentifier]; lock.unlock()
         guard let e else { return }
         if let err = error as NSError? {
+            // a dropped connection leaves what came: the next try goes on from it (a cancelled one saved its own)
+            lock.lock(); let key = keyOf[e.id]; lock.unlock()
+            if err.code != NSURLErrorCancelled, let data = err.userInfo[NSURLSessionDownloadTaskResumeData] as? Data { saveResume(key, data) }
+            else if err.code != NSURLErrorCancelled { dropResume(key) }
             if err.code == NSURLErrorCancelled { finish(task, ["id": e.id, "cancelled": true]) }
             else if err.code == NSURLErrorNotConnectedToInternet { finish(task, ["id": e.id, "error": "You're offline."]) }
             else { finish(task, ["id": e.id, "error": "The download stopped before it finished. Try again."]) }
