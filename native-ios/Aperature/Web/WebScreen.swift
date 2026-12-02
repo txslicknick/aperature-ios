@@ -57,6 +57,11 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         // v1.0.59: may the page's automatic downloads run now? (Wi-Fi, charging or over half, not Low Power Mode)
         DlGate.shared.changed = { [weak self] in self?.tellDlGate(); if !DlGate.shared.ok { Downloads.shared.pauseAuto() } }
         gateTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.tellDlGate() }
+        // v1.0.60: what went on with the downloads while the page wasn't there (the system does them with the app closed)
+        Downloads.shared.sendSync = { [weak self] m in
+            guard let data = try? JSONSerialization.data(withJSONObject: [m]), let arr = String(data: data, encoding: .utf8) else { return }
+            self?.web.evaluateJavaScript("window.__apDlSync && window.__apDlSync(\(arr)[0])", completionHandler: nil)
+        }
         Downloads.shared.send = { [weak self] m in
             guard let data = try? JSONSerialization.data(withJSONObject: [m]), let arr = String(data: data, encoding: .utf8) else { return }
             self?.web.evaluateJavaScript("window.__apDl && window.__apDl(\(arr)[0])", completionHandler: nil)
@@ -105,6 +110,8 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
             }
         case "download":
             Downloads.shared.start(id: body["id"] as? String ?? "", url: body["url"] as? String ?? "", name: body["name"] as? String ?? "", auto: (body["auto"] as? Bool) == true, key: body["key"] as? String)
+        case "download-ack":
+            Downloads.shared.ack(id: body["id"] as? String ?? "")
         case "download-cancel":
             Downloads.shared.cancel(id: body["id"] as? String ?? "")
         case "download-delete":
@@ -168,6 +175,7 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self else { return }
             self.pageReady = true
+            Downloads.shared.tellSync()   // (v1.0.60)
             if let l = self.waiting { self.waiting = nil; self.playIncoming(l) }
         }
     }
