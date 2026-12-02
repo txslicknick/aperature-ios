@@ -904,7 +904,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
             netAt = now
             if startMs >= 0 {
                 let ahead = Double(m.getString("demuxer-cache-duration") ?? "") ?? 0
-                netPush?(job.n, m.playlistPos, ["kbps": Int(have / 1000), "ahead": Int(ahead.rounded()), "need": Int(need / 1000), "stalls": stalls, "stallSecs": Int(stallSecs.rounded()), "h": videoHeight, "why": stop ? "stall" : "tick"])
+                netPush?(job.n, m.playlistPos, ["kbps": Int(have / 1000), "ahead": Int(ahead.rounded()), "need": Int(need / 1000), "stalls": stalls, "stallSecs": Int(stallSecs.rounded()), "h": videoHeight, "why": stop ? "stop" : "tick"])
             }
         }
         guard bwN >= 8 else { return }
@@ -916,8 +916,9 @@ final class PlayerViewController: UIViewController, MPVDelegate {
     func switchStream(index i: Int, url: String) {
         guard let m = mpv, !finished, i == m.playlistPos, url.hasPrefix("https://") || url.hasPrefix("http://") else { switchSaid?(job.n, i, false, "not now"); return }
         pendingSwitch = (i, Date())
-        extAdded.remove(i); planner.forget(i)
+        extAdded.remove(i); planner.forget(i); langsCheckedPos = -1   // (the language rules look at the new file again unless a fresh plan comes)
         bwSum = 0; bwN = 0; emaBps = 0; lastWait = 0; videoCodec = ""; startMs = -1
+        stalls = 0; stallSecs = 0; stallSince = nil; stallNoted = false   // (the new stream counts its own stops)
         m.reroute(i, url: url, viaPC: false, at: m.position)
     }
     private func switchTick(_ m: MPV) {
