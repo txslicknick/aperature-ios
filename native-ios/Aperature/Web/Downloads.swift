@@ -34,6 +34,7 @@ final class Downloads: NSObject, URLSessionDownloadDelegate {
     private var reported: Set<Int> = []       // tasks that already said how they ended
     private var lastSent: [Int: Date] = [:]
     private var bg: UIBackgroundTaskIdentifier = .invalid
+    private var autoIds: Set<String> = []     // v1.0.59: the page's own (download-ahead) downloads: held by DlGate
 
     override init() {
         super.init()
@@ -46,7 +47,8 @@ final class Downloads: NSObject, URLSessionDownloadDelegate {
 
     private func post(_ m: [String: Any]) { DispatchQueue.main.async { self.send?(m) } }
 
-    func start(id: String, url: String, name: String) {
+    func start(id: String, url: String, name: String, auto: Bool = false) {
+        if auto && !DlGate.shared.ok { post(["id": id, "cancelled": true, "paused": DlGate.shared.why]); return }
         guard Downloads.validId(id), let u = URL(string: url), let sch = u.scheme?.lowercased(), sch == "http" || sch == "https" else {
             post(["id": id, "error": "That stream can't be saved."]); return
         }
@@ -54,9 +56,15 @@ final class Downloads: NSObject, URLSessionDownloadDelegate {
         if ext.isEmpty || ext.count > 5 || ext.range(of: "^[a-z0-9]+$", options: .regularExpression) == nil { ext = u.pathExtension.lowercased() }
         if ext.isEmpty || ext.count > 5 || ext.range(of: "^[a-z0-9]+$", options: .regularExpression) == nil { ext = "mkv" }
         let t = session.downloadTask(with: u)
-        lock.lock(); byId[id] = t; byTask[t.taskIdentifier] = (id, ext); lock.unlock()
+        lock.lock(); byId[id] = t; byTask[t.taskIdentifier] = (id, ext); if auto { autoIds.insert(id) }; lock.unlock()
         holdBackground()
         t.resume()
+    }
+
+    // the gate closed (mobile data, low battery, Low Power Mode): the automatic ones stop; the page starts them again when it opens
+    func pauseAuto() {
+        lock.lock(); let ids = autoIds.compactMap { byId[$0] }; lock.unlock()
+        ids.forEach { $0.cancel() }
     }
 
     func cancel(id: String) {
@@ -98,7 +106,7 @@ final class Downloads: NSObject, URLSessionDownloadDelegate {
     private func finish(_ task: URLSessionTask, _ msg: [String: Any]) {
         lock.lock()
         let first = reported.insert(task.taskIdentifier).inserted
-        if let e = byTask[task.taskIdentifier] { byId[e.id] = nil }
+        if let e = byTask[task.taskIdentifier] { byId[e.id] = nil; autoIds.remove(e.id) }
         let none = byId.isEmpty
         lock.unlock()
         if first { post(msg) }
