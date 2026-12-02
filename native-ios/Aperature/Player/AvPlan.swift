@@ -17,6 +17,8 @@ final class AvPlanner {
     private var lastPos = -1.0, played = 0.0, sinceCheck = 0.0, switchedAt = -Double.infinity, pickedAt = 0.0
     var event: ((String, Bool) -> Void)?   // (code, ok): totals on the page (no names)
 
+    // one episode's plan goes (its file was swapped for another): the page sends a fresh one
+    func forget(_ i: Int) { plans[i] = nil; applied.remove(i); decided.remove(i); if curPos == i { curPos = -1 } }
     func set(index: Int, plan: [String: Any]) { plans[index] = plan; applied.remove(index); decided.remove(index) }
     // the plan chose this episode's subtitles (or Off): the older rules stand aside. A plan with nothing this player could
     // load (subtitles only from your own addons, which the server doesn't ask; or none of its links loaded) decides

@@ -37,7 +37,7 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         ucc.add(WeakHandler(self), name: "aperature")
         ucc.addScriptMessageHandler(ChapterStore.shared, contentWorld: .page, name: "apStore")   // v1.0.58: saved chapters, in the app's own storage
         // v1.12: what this app can do (the page saves downloads through the app when it can)
-        ucc.addUserScript(WKUserScript(source: "window.__apCaps = { download: 1, theater: 1, avplan: 1, chapterStore: 1, auth: 1 }; window.__apNative = 'ios';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        ucc.addUserScript(WKUserScript(source: "window.__apCaps = { download: 1, theater: 1, avplan: 1, chapterStore: 1, auth: 1, net: 1, switchStream: 1 }; window.__apNative = 'ios';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.userContentController = ucc
 
         web = WKWebView(frame: .zero, configuration: config)
@@ -82,6 +82,9 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
             guard let p = player, let n = body["n"] as? String, n == p.jobId, let raw = body["list"] as? [[String: Any]] else { return }
             let list = raw.map { d in d.compactMapValues { $0 as? String } }
             p.setSubs(index: (body["i"] as? NSNumber)?.intValue ?? 0, list: list)
+        case "switch":   // v1.0.58: the page wants a lower stream of this episode, from the same place
+            guard let p = player, let n = body["n"] as? String, n == p.jobId, let u = body["u"] as? String else { return }
+            p.switchStream(index: (body["i"] as? NSNumber)?.intValue ?? -1, url: u)
         case "avplan":   // the audio/subtitle plan for an episode (AvPlan.swift)
             guard let p = player, let n = body["n"] as? String, n == p.jobId, let plan = body["plan"] as? [String: Any] else { return }
             p.setPlan(index: (body["i"] as? NSNumber)?.intValue ?? 0, plan: plan)
@@ -196,6 +199,17 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
             if why == "bg" { bg = UIApplication.shared.beginBackgroundTask(expirationHandler: nil) }
             self?.web.evaluateJavaScript("window.__apNativeTick && window.__apNativeTick(\(arr)[0], \(i), \(p), \(d), \(arr)[1])", completionHandler: nil)
             if bg != .invalid { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { UIApplication.shared.endBackgroundTask(bg) } }
+        }
+        // v1.0.58: how fast the source sends against what the file needs (every 10 s and at each stop), and the answer to a switch
+        vc.netPush = { [weak self] n, i, o in
+            guard let d = try? JSONSerialization.data(withJSONObject: [n]), let arr = String(data: d, encoding: .utf8),
+                  let od = try? JSONSerialization.data(withJSONObject: o), let js = String(data: od, encoding: .utf8) else { return }
+            self?.web.evaluateJavaScript("window.__apNativeNet && window.__apNativeNet(\(arr)[0], \(i), \(js))", completionHandler: nil)
+        }
+        vc.switchSaid = { [weak self] n, i, ok, why in
+            guard let d = try? JSONSerialization.data(withJSONObject: [n, why]), let arr = String(data: d, encoding: .utf8) else { return }
+            let flag = ok ? "true" : "false"
+            self?.web.evaluateJavaScript("window.__apNativeSwitched && window.__apNativeSwitched(\(arr)[0], \(i), \(flag), \(arr)[1])", completionHandler: nil)
         }
         vc.modalPresentationStyle = .fullScreen
         player = vc

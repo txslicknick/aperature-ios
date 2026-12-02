@@ -206,12 +206,16 @@ final class MPV {
             if pos > 1 { o.append("start=\(Int(pos))") }
             if let t = self.job.items[i].t, !t.isEmpty { o.append("force-media-title=%\(t.utf8.count)%\(t)") }
             let u = viaPC ? url : (self.mapUrl?(url) ?? url)
+            self.rerouted = u
             self.command(["loadfile", u, "insert-at-play", String(i), o.joined(separator: ",")])
             self.command(["playlist-remove", String(i + 1)])
         }
     }
     // when the last jump was (a load right after one is the jump, not a stop to load)
     private(set) var seekedAt = Date.distantPast
+    // the address mpv was last given by `reroute` (what plays now, if `path` says so), and whether this entry has shown a frame
+    private(set) var rerouted: String?
+    var entryShown: Bool { entryPlayed }
 
     // ---- options and properties
     private func opt(_ name: String, _ value: String) { if let h = handle { mpv_set_option_string(h, name, value) } }
