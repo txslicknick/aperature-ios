@@ -171,4 +171,5 @@ struct PlayResult: Encodable {
     var fs: Int = 0
     var vh: Int = 0
     var rt: String = "direct"
+    var sw: Int = 0             // stream switches in this play (the page asked for a lower stream)
 }

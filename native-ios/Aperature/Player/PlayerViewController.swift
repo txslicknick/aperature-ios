@@ -853,7 +853,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
         stallSince = Date()
         // v1.0.58: it starts at once, but after a stop it gathers more each time before going on (one longer wait
         // instead of stop after stop): 4 s, 10 s, then 20 s
-        m.setString("cache-pause-wait", stalls == 1 ? "4" : stalls == 2 ? "10" : "20")
+        waitTick(m, Date(), stop: true)
         if viaPC { pcStalls += 1; if pcStalls >= 2 { leavePC(m) } }
         if !stallNoted && stalls >= 3 && Date().timeIntervalSince(firstStall) < 300 {
             stallNoted = true
@@ -875,10 +875,60 @@ final class PlayerViewController: UIViewController, MPVDelegate {
         if kicks > 3 { mpvEnded(error: true); return }
         m.kick()
     }
+    // v1.0.100 (the owner: "stop buffering altogether"): the source's speed lately (bytes a second, about the last 20 s), told to
+    // the page every 10 s and at each stop so it can pick a stream that fits; and how long a stop to load waits before it
+    // goes on: 2 s, after stops 4 / 10 / 20 s, and when the source is slower than the file needs, as long as it takes to be
+    // ahead for the rest of it (up to 5 minutes) — one wait instead of stop after stop
+    var netPush: ((String, Int, [String: Any]) -> Void)?
+    var switchSaid: ((String, Int, Bool, String) -> Void)?
+    private var emaBps = 0.0, lastLoadAt = Date.distantPast, netAt = Date.distantPast, lastWait = 0
+    private var pendingSwitch: (i: Int, at: Date)?
+    private var switchCount = 0
     private func loadTick() {
+        let now = Date()
+        let dt = lastLoadAt == .distantPast ? 0 : min(1.0, now.timeIntervalSince(lastLoadAt))
+        lastLoadAt = now
         if let m = mpv { mediaInfo(m) }
-        guard let m = mpv, m.getString("demuxer-cache-idle") != "yes", let cs = Double(m.getString("cache-speed") ?? ""), cs > 50000 else { return }
-        bwSum += cs; bwN += 1
+        guard let m = mpv else { return }
+        switchTick(m)
+        if m.getString("demuxer-cache-idle") != "yes", let cs = Double(m.getString("cache-speed") ?? ""), cs > 50000 {
+            bwSum += cs; bwN += 1
+            emaBps = emaBps <= 0 ? cs : emaBps + (cs - emaBps) * (1 - exp(-dt / 20.0))
+        }
+        waitTick(m, now, stop: false)
+    }
+    private func waitTick(_ m: MPV, _ now: Date, stop: Bool) {
+        guard m.everPlayed, m.duration > 60 else { return }
+        let size = Double(m.getString("file-size") ?? "") ?? 0
+        let need = size > 0 ? size * 8 / m.duration : 0, have = emaBps * 8
+        if now.timeIntervalSince(netAt) >= 10 || stop {
+            netAt = now
+            if startMs >= 0 {
+                let ahead = Double(m.getString("demuxer-cache-duration") ?? "") ?? 0
+                netPush?(job.n, m.playlistPos, ["kbps": Int(have / 1000), "ahead": Int(ahead.rounded()), "need": Int(need / 1000), "stalls": stalls, "stallSecs": Int(stallSecs.rounded()), "h": videoHeight, "why": stop ? "stop" : "tick"])
+            }
+        }
+        guard bwN >= 8 else { return }
+        var w = stalls == 0 ? 2 : stalls == 1 ? 4 : stalls == 2 ? 10 : 20
+        if need > 0 && have > 0 && have < need * 0.97 { w = max(w, Int(min(300, (1 - have / need) * max(0, m.duration - m.position) * 1.1 + 4))) }
+        if abs(w - lastWait) >= 2 || (w != lastWait && w <= 4) { lastWait = w; m.setString("cache-pause-wait", String(w)) }
+    }
+    // the page asks for a lower stream of this episode: the same place, from its new address; it says whether it took
+    func switchStream(index i: Int, url: String) {
+        guard let m = mpv, !finished, i == m.playlistPos, url.hasPrefix("https://") || url.hasPrefix("http://") else { switchSaid?(job.n, i, false, "not now"); return }
+        pendingSwitch = (i, Date()); switchCount += 1
+        extAdded.remove(i); planner.forget(i); langsCheckedPos = -1   // (the language rules look at the new file again unless a fresh plan comes)
+        bwSum = 0; bwN = 0; emaBps = 0; lastWait = 0; videoCodec = ""; startMs = -1
+        stalls = 0; stallSecs = 0; stallSince = nil; stallNoted = false   // (the new stream counts its own stops)
+        m.reroute(i, url: url, viaPC: false, at: m.position)
+    }
+    private func switchTick(_ m: MPV) {
+        guard let p = pendingSwitch else { return }
+        let done = m.entryShown, late = Date().timeIntervalSince(p.at) > 40
+        guard done || late else { return }
+        pendingSwitch = nil
+        let ok = done && m.rerouted != nil && m.getString("path") == m.rerouted
+        switchSaid?(job.n, p.i, ok, ok ? "" : done ? "went back" : "too slow")
     }
     private var shownIndex = -1
     func mpvFile(_ index: Int) {
@@ -1040,7 +1090,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
         if let since = stallSince { stallSecs += Date().timeIntervalSince(since); stallSince = nil }
         var result = PlayResult(n: job.n, i: m?.playlistPos ?? 0, p: sleepReset ? 0 : Int(m?.position ?? 0), d: Int(m?.duration ?? 0), e: error ? 1 : 0, sd: sd, sk: skipSecs, bw: bwN > 0 ? Int(bwSum / Double(bwN)) : 0, st: stalls, pa: pickedAudio, ps: pickedSub, nx: wantNext, an: changedAuto ? (autoplay ? 1 : 0) : nil, vb: changedBoost ? volBoost : nil, so: changedOpacity ? subOpacity : nil, sl: slowHeight, cm: Int((m?.maxBytes ?? 0) >> 20), cf: Int((m?.freeAtStart ?? 0) >> 30), ch: capHits, zz: sleepReset ? 1 : 0, wl: wrongLen ? 1 : 0, w: finishedIdx.sorted())
         result.ms = startMs; result.bs = Int(stallSecs.rounded()); result.vc = videoCodec; result.ac = audioCodec; result.fm = fileKind
-        result.fs = fileBytes; result.vh = videoHeight; result.rt = usedPC ? "home-pc" : "direct"
+        result.fs = fileBytes; result.vh = videoHeight; result.sw = switchCount; result.rt = usedPC ? "home-pc" : "direct"
         if wantNext > 0, let at = sleepAt { Self.carriedSleep = (at: at, handedAt: Date()) } else { Self.carriedSleep = nil }   // v1.0.71 (iOS)
         // v1.0.80 (iOS): PiP ends with the player; mpv is destroyed once no PiP frame is being taken from it
         if let p = pip { pip = nil; p.shutdown { m?.destroy() } } else { m?.destroy() }

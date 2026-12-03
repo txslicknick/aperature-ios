@@ -37,7 +37,7 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         ucc.add(WeakHandler(self), name: "aperature")
         ucc.addScriptMessageHandler(ChapterStore.shared, contentWorld: .page, name: "apStore")   // v1.0.58: saved chapters, in the app's own storage
         // v1.12: what this app can do (the page saves downloads through the app when it can)
-        ucc.addUserScript(WKUserScript(source: "window.__apCaps = { download: 1, theater: 1, avplan: 1, chapterStore: 1, auth: 1 }; window.__apNative = 'ios';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        ucc.addUserScript(WKUserScript(source: "window.__apCaps = { download: 1, theater: 1, avplan: 1, chapterStore: 1, auth: 1, net: 1, switchStream: 1, dlGate: 1 }; window.__apNative = 'ios';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.userContentController = ucc
 
         web = WKWebView(frame: .zero, configuration: config)
@@ -54,10 +54,25 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         // a notification tapped: its page here
         Notifier.shared.onOpen = { [weak self] u in self?.web.load(URLRequest(url: u)) }
         IncomingLink.shared.handler = { [weak self] link in self?.playIncoming(link) }
+        // v1.0.59: may the page's automatic downloads run now? (Wi-Fi, charging or over half, not Low Power Mode)
+        DlGate.shared.changed = { [weak self] in self?.tellDlGate(); if !DlGate.shared.ok { Downloads.shared.pauseAuto() } }
+        gateTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.tellDlGate() }
+        // v1.0.60: what went on with the downloads while the page wasn't there (the system does them with the app closed)
+        Downloads.shared.sendSync = { [weak self] m in
+            guard let data = try? JSONSerialization.data(withJSONObject: [m]), let arr = String(data: data, encoding: .utf8) else { return }
+            self?.web.evaluateJavaScript("window.__apDlSync && window.__apDlSync(\(arr)[0])", completionHandler: nil)
+        }
         Downloads.shared.send = { [weak self] m in
             guard let data = try? JSONSerialization.data(withJSONObject: [m]), let arr = String(data: data, encoding: .utf8) else { return }
             self?.web.evaluateJavaScript("window.__apDl && window.__apDl(\(arr)[0])", completionHandler: nil)
         }
+    }
+
+    private var gateTimer: Timer?
+    private func tellDlGate() {
+        let g = DlGate.shared
+        guard let d = try? JSONSerialization.data(withJSONObject: [g.why]), let arr = String(data: d, encoding: .utf8) else { return }
+        web.evaluateJavaScript("window.__apDlGate && window.__apDlGate({ok:\(g.ok ? "true" : "false"),why:\(arr)[0]})", completionHandler: nil)
     }
 
     // ---- web → app
@@ -82,6 +97,9 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
             guard let p = player, let n = body["n"] as? String, n == p.jobId, let raw = body["list"] as? [[String: Any]] else { return }
             let list = raw.map { d in d.compactMapValues { $0 as? String } }
             p.setSubs(index: (body["i"] as? NSNumber)?.intValue ?? 0, list: list)
+        case "switch":   // v1.0.58: the page wants a lower stream of this episode, from the same place
+            guard let p = player, let n = body["n"] as? String, n == p.jobId, let u = body["u"] as? String else { return }
+            p.switchStream(index: (body["i"] as? NSNumber)?.intValue ?? -1, url: u)
         case "avplan":   // the audio/subtitle plan for an episode (AvPlan.swift)
             guard let p = player, let n = body["n"] as? String, n == p.jobId, let plan = body["plan"] as? [String: Any] else { return }
             p.setPlan(index: (body["i"] as? NSNumber)?.intValue ?? 0, plan: plan)
@@ -91,7 +109,9 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
                 DispatchQueue.main.async { self?.web.evaluateJavaScript("window.__apRokuDone && window.__apRokuDone(\(json))", completionHandler: nil) }
             }
         case "download":
-            Downloads.shared.start(id: body["id"] as? String ?? "", url: body["url"] as? String ?? "", name: body["name"] as? String ?? "")
+            Downloads.shared.start(id: body["id"] as? String ?? "", url: body["url"] as? String ?? "", name: body["name"] as? String ?? "", auto: (body["auto"] as? Bool) == true, key: body["key"] as? String)
+        case "download-ack":
+            Downloads.shared.ack(id: body["id"] as? String ?? "")
         case "download-cancel":
             Downloads.shared.cancel(id: body["id"] as? String ?? "")
         case "download-delete":
@@ -155,6 +175,7 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self else { return }
             self.pageReady = true
+            Downloads.shared.tellSync()   // (v1.0.60)
             if let l = self.waiting { self.waiting = nil; self.playIncoming(l) }
         }
     }
@@ -196,6 +217,17 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
             if why == "bg" { bg = UIApplication.shared.beginBackgroundTask(expirationHandler: nil) }
             self?.web.evaluateJavaScript("window.__apNativeTick && window.__apNativeTick(\(arr)[0], \(i), \(p), \(d), \(arr)[1])", completionHandler: nil)
             if bg != .invalid { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { UIApplication.shared.endBackgroundTask(bg) } }
+        }
+        // v1.0.58: how fast the source sends against what the file needs (every 10 s and at each stop), and the answer to a switch
+        vc.netPush = { [weak self] n, i, o in
+            guard let d = try? JSONSerialization.data(withJSONObject: [n]), let arr = String(data: d, encoding: .utf8),
+                  let od = try? JSONSerialization.data(withJSONObject: o), let js = String(data: od, encoding: .utf8) else { return }
+            self?.web.evaluateJavaScript("window.__apNativeNet && window.__apNativeNet(\(arr)[0], \(i), \(js))", completionHandler: nil)
+        }
+        vc.switchSaid = { [weak self] n, i, ok, why in
+            guard let d = try? JSONSerialization.data(withJSONObject: [n, why]), let arr = String(data: d, encoding: .utf8) else { return }
+            let flag = ok ? "true" : "false"
+            self?.web.evaluateJavaScript("window.__apNativeSwitched && window.__apNativeSwitched(\(arr)[0], \(i), \(flag), \(arr)[1])", completionHandler: nil)
         }
         vc.modalPresentationStyle = .fullScreen
         player = vc

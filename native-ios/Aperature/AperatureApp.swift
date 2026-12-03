@@ -3,9 +3,18 @@
 // One source body. Many apertures. No compulsory simultaneity.
 import SwiftUI
 import AVFoundation
+import UIKit
+
+// v1.0.60: iOS wakes the app when downloads it was doing for it (background sessions) have news — the app picks them up
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+        Downloads.shared.bgCompletion = completionHandler
+    }
+}
 
 @main
 struct AperatureApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     init() {
         // play with the ring/silent switch off, like a video app
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])

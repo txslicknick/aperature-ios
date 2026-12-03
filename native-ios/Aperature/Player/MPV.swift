@@ -124,7 +124,7 @@ final class MPV {
         let free = Prefetch.freeBytes()
         let maxBytes = max(gib, min(24 * gib, free - 3 * gib))
         self.maxBytes = maxBytes; self.freeAtStart = free
-        opt("demuxer-max-bytes", "\(maxBytes >> 20)MiB"); opt("demuxer-max-back-bytes", "512MiB")
+        opt("demuxer-max-bytes", "\(maxBytes >> 20)MiB"); opt("demuxer-max-back-bytes", "1GiB")   // (v1.0.58: a skip back is from the buffer: ~5 minutes of a 25 Mbps file)
         opt("demuxer-readahead-secs", "86400"); opt("cache-secs", "86400"); opt("network-timeout", "60")
         // v1.9.6: fewer stops to load — bigger network reads, and after a stop it gathers 8 s before going on
         opt("stream-buffer-size", "4MiB"); opt("cache-pause-wait", "2")   // (v1.16.35: a stall waits 2 s, not 8)
@@ -206,12 +206,16 @@ final class MPV {
             if pos > 1 { o.append("start=\(Int(pos))") }
             if let t = self.job.items[i].t, !t.isEmpty { o.append("force-media-title=%\(t.utf8.count)%\(t)") }
             let u = viaPC ? url : (self.mapUrl?(url) ?? url)
+            self.rerouted = u
             self.command(["loadfile", u, "insert-at-play", String(i), o.joined(separator: ",")])
             self.command(["playlist-remove", String(i + 1)])
         }
     }
     // when the last jump was (a load right after one is the jump, not a stop to load)
     private(set) var seekedAt = Date.distantPast
+    // the address mpv was last given by `reroute` (what plays now, if `path` says so), and whether this entry has shown a frame
+    private(set) var rerouted: String?
+    var entryShown: Bool { entryPlayed }
 
     // ---- options and properties
     private func opt(_ name: String, _ value: String) { if let h = handle { mpv_set_option_string(h, name, value) } }
@@ -289,7 +293,9 @@ final class MPV {
 
     // ---- what the screen does
     func togglePause() { setFlag("pause", !(getString("pause") == "yes")) }
-    func seek(by s: Double) { command(["seek", String(s), "relative+exact"]) }
+    // v1.0.58: a skip lands on the nearest keyframe (at once, from what is already loaded); exact seeks stay for where you
+    // were (coming back to the app, a stuck file) — see `kick`
+    func seek(by s: Double) { command(["seek", String(s), "relative+keyframes"]) }
     func seek(to s: Double) { command(["seek", String(s), "absolute+keyframes"]) }
     func next() { command(["playlist-next", "force"]) }
     // v1.9.6: a downloaded episode takes its place in the playlist (append, move into place, drop the address it replaces)
