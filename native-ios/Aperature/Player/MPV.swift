@@ -399,6 +399,16 @@ final class MPV {
                             self.halted = true
                             self.command(["stop"])
                             DispatchQueue.main.async { self.delegate?.mpvEnded(error: true) }
+                        } else if end.reason == MPV_END_FILE_REASON_ERROR
+                                    || (end.reason == MPV_END_FILE_REASON_EOF && !self.entryPlayed)
+                                    || (end.reason == MPV_END_FILE_REASON_EOF && self.duration > 120 && self.position >= 0 && self.position < self.duration - 90 && self.position < self.duration * 0.9) {
+                            // v1.0.104 (the owner: resuming from another device "keeps not trying another file and instead skips
+                            // ahead"): a file that broke after it started, ended before it ever showed (a resume point past its
+                            // end) or stopped long before its end never lets mpv go on to the next episode — it stops with its
+                            // error and the page plays another file of THIS episode from the same second
+                            self.halted = true
+                            self.command(["stop"])
+                            DispatchQueue.main.async { self.delegate?.mpvEnded(error: true) }
                         }
                     }
                 case MPV_EVENT_SHUTDOWN:

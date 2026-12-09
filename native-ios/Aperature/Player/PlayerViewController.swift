@@ -952,10 +952,9 @@ final class PlayerViewController: UIViewController, MPVDelegate {
             if let m = mpv, tryThroughPC(m) { return }
             guard !errorShown else { return }
             errorShown = true
-            if presentedViewController != nil { finish(error: true); return }
-            let a = UIAlertController(title: "This file didn't play", message: "Pick another file for it in Aperature.", preferredStyle: .alert)
-            a.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in self?.finish(error: true) })
-            present(a, animated: true)
+            // v1.0.104: no "Pick another file" alert — straight back to the page, which plays another file of this episode
+            // from the same second (up to 3 more), and only then asks
+            finish(error: true)
         } else {
             // the last one played to its end: Aperature plays the next (autoplay on)
             // v1.0.71 (iOS): …unless the sleep timer said "end of this episode" (or is asking "Still watching?"): it
