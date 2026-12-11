@@ -30,7 +30,9 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.allowsPictureInPictureMediaPlayback = true
-        config.applicationNameForUserAgent = "AperatureApp/1.0 Mobile/15E148 Safari/604.1"
+        // v1.0.124: the app's own version (1.0.<build>), so its play reports say which build played (it was always "1.0")
+        let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0"
+        config.applicationNameForUserAgent = "AperatureApp/\(ver) Mobile/15E148 Safari/604.1"
         config.websiteDataStore = .default()
         config.limitsNavigationsToAppBoundDomains = true   // v1.0.58: turns the service worker on (offline opening)
         let ucc = WKUserContentController()

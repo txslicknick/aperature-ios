@@ -366,7 +366,19 @@ final class MPV {
                     case ("eof-reached", MPV_FORMAT_FLAG):
                         let v = data.map { $0.assumingMemoryBound(to: Int32.self).pointee != 0 } ?? false
                         // the last file played to its end (keep-open holds it): done
-                        if v && !self.hasNext { DispatchQueue.main.async { self.delegate?.mpvEnded(error: false) } }
+                        // v1.0.124 (Nick: Remake Our Life! E5 "just stopped" at 20:25 of 23:40 — its source stopped sending): the last
+                        // file "at its end" long before its real end is a failure, not the end — the page plays another file of this
+                        // episode from that second (the END_FILE rule above never sees it: keep-open holds the last file instead)
+                        if v && !self.hasNext && !self.halted {
+                            let p = self.position, d = self.duration
+                            if d > 120 && p >= 0 && p < d - 90 && p < d * 0.9 {
+                                self.halted = true
+                                self.command(["stop"])
+                                DispatchQueue.main.async { self.delegate?.mpvEnded(error: true) }
+                            } else {
+                                DispatchQueue.main.async { self.delegate?.mpvEnded(error: false) }
+                            }
+                        }
                     case ("video-params/sig-peak", MPV_FORMAT_DOUBLE):
                         // HDR on a screen that shows it: let the picture through as HDR
                         if let d = data, d.assumingMemoryBound(to: Double.self).pointee > 1.0 {
