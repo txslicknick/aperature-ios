@@ -1,0 +1,77 @@
+# MPVKit for Aperature: MPVKit 1.0.0 (mpvkit/MPVKit, LGPL), with FFmpeg's sound filters that Boost needs added — the
+# stock build has equalizers only, so Boost on the iPhone was plain gain and clipped. Added: alimiter, acompressor,
+# dynaudnorm, and the theater chain's lowshelf / highshelf / bass / treble / acrossover / crystalizer / aexciter (the same
+# chain as the Windows player). Only FFmpeg and mpv are built here; MPVKit downloads every other library prebuilt.
+# The xcframeworks go on a pre-release (never "latest": SideStore's feed reads the latest release), which
+# native-ios/MPVKit/Package.swift points at, so app builds just download them.
+name: MPVKit (Boost filters)
+on:
+  workflow_dispatch:
+  push:
+    branches: [mpvkit]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 240
+    env:
+      TAG: mpvkit-1.0.0-boost1
+      FILTERS: alimiter acompressor dynaudnorm lowshelf highshelf bass treble acrossover crystalizer aexciter asplit
+    steps:
+      - name: Xcode
+        run: sudo xcode-select -s /Applications/Xcode_16.4.app || sudo xcode-select -s /Applications/Xcode_16.2.app || true; xcodebuild -version
+      - name: MPVKit 1.0.0 source, with the filters
+        run: |
+          set -e
+          git clone -q --depth 1 -b 1.0.0 https://github.com/mpvkit/MPVKit.git mpvkit
+          cd mpvkit
+          F=Sources/BuildScripts/XCFrameworkBuild/main.swift
+          add=""; for f in $FILTERS; do add="$add \"--enable-filter=$f\","; done
+          sed -i '' "s|\"--enable-filter=vflip\", \"--enable-filter=volume\",|\"--enable-filter=vflip\", \"--enable-filter=volume\",$add|" "$F"
+          for f in $FILTERS; do grep -q "\"--enable-filter=$f\"" "$F" || { echo "::error::$f was not added"; exit 1; }; done
+          grep -n "enable-filter=volume" "$F"
+      - name: Tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          brew install autoconf automake libtool ninja rename wget nasm pkg-config || true
+          pipx install meson==1.4.2 || python3 -m pip install --user --break-system-packages meson==1.4.2
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build (iOS, LGPL)
+        working-directory: mpvkit
+        run: |
+          meson --version
+          make build platform=ios
+          ls -la dist/release
+      - name: Check the filters are in libavfilter
+        working-directory: mpvkit/dist/release
+        run: |
+          set -e
+          rm -rf /tmp/chk && mkdir /tmp/chk && unzip -q Libavfilter.xcframework.zip -d /tmp/chk
+          find /tmp/chk -maxdepth 3
+          D=$(find /tmp/chk -type d -name 'ios-arm64' | head -1)
+          test -n "$D"
+          : > /tmp/syms; find "$D" -type f | while read -r x; do nm "$x" 2>/dev/null >> /tmp/syms || true; done
+          wc -l /tmp/syms
+          for f in $FILTERS; do grep -q "_ff_af_$f\$" /tmp/syms || { echo "::error::ff_af_$f missing"; exit 1; }; done
+          echo "all filters present"
+      - name: Publish as a pre-release
+        working-directory: mpvkit/dist/release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          files=""
+          for n in Libmpv Libavcodec Libavdevice Libavfilter Libavformat Libavutil Libswresample Libswscale; do
+            test -s $n.xcframework.zip && test -s $n.xcframework.checksum.txt
+            files="$files $n.xcframework.zip $n.xcframework.checksum.txt"
+            echo "$n $(cat $n.xcframework.checksum.txt)"
+          done
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" $files --repo "$GITHUB_REPOSITORY" --title "MPVKit 1.0.0 + Boost filters" \
+            --notes "MPVKit 1.0.0 (LGPL) for iOS with FFmpeg's $FILTERS filters added. Used by native-ios/MPVKit/Package.swift." \
+            --prerelease --latest=false
