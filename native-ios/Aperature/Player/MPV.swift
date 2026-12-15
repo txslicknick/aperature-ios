@@ -138,7 +138,7 @@ final class MPV {
         // v1.9.8: the profile's subtitle look (Aperature › Profile)
         if let ss = job.ss, let fs = ["s": "38", "m": "46", "l": "54", "xl": "64"][ss] { opt("sub-font-size", fs) }
         for (k, v) in MPV.subLook(sc: job.sc, sb: job.sb, so: job.so ?? 100) { opt(k, v) }
-        opt("volume-max", "400"); if let vb = job.vb, vb > 100, vb <= 400 { opt("volume", String(vb)); opt("af", MPV.theaterFilter(vb, eq: job.be)) }   // v1.13.2: Boost's theater sound (v1.17.4: or the profile's own)
+        opt("volume-max", "400"); if let vb = job.vb, vb > 100, vb <= 400 { opt("af", MPV.theaterFilter(vb, eq: job.be)) }   // v1.13.2: Boost's theater sound (v1.17.4: or the profile's own; v1.0.125: its gain is in the chain, mpv's volume stays 100)
         opt("keep-open", job.an == 0 ? "always" : "yes");   // (v1.12.5: autoplay off: each episode stops at its end) opt("idle", "yes"); opt("ytdl", "no"); opt("input-default-bindings", "no")
         opt("audio-client-name", "Aperature")
         mpv_request_log_messages(h, "no")
@@ -229,36 +229,54 @@ final class MPV {
     // v1.12.5: the profile's subtitle look as mpv options: colour, box / outline, and opacity (every colour's alpha)
     // v1.13.2: Boost's theater sound at a level (101–400): deep bass, clearer voices, a compressor that lifts quiet
     // dialogue and holds the loud parts, a limiter — more of each the further past 100 it goes. "" = the file as it is.
+    // v1.0.125: the Windows player's chain, now that this app's MPVKit is our own build with FFmpeg's compressor and
+    // limiter in it (txslicknick/aperature-ios, workflow "MPVKit (Boost filters)"). mpv's own volume stays at 100: its
+    // gain is cubic (400% = +36 dB) and comes after the filters, so no limiter could hold it. Boost's gain is the chain's
+    // first step instead (level / 100, as on the website), and its last is a limiter at -1.5 dBFS run at 192 kHz (so the
+    // peaks between samples are caught too), back to 48 kHz. Measured on the Boost reel (libmpv 0.42, this exact chain):
+    // true peaks -1.2 to -1.4 dBTP at every level; -18.7 / -14.8 / -13.6 / -11.0 / -9.4 / -9.0 / -8.9 / -8.6 LUFS at
+    // 100 / 125 / 150 / 200 / 250 / 300 / 350 / 400 %. (The raw gain before this clipped from 101%: +12.7 dBTP at 150%.)
     static func theaterFilter(_ level: Int, eq: String? = nil) -> String {
         if level <= 100 { return "" }
         if let tuned = tunedFilter(level, eq) { return tuned }   // v1.17.4
         let t = min(1.0, Double(level - 100) / 300.0)
-        func f(_ v: Double) -> String { String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), v) }
-        // v1.17.2: this app's player (MPVKit 1.0.0) is built with only FFmpeg's equalizer filters — lowshelf, bass, treble,
-        // acompressor and alimiter aren't in it, so the theater chain before this never ran here (mpv dropped it and Boost
-        // was just louder). What it can do: the detail — where a chain's clink or glass sits (6 kHz) and the air above
-        // 9.5 kHz — with firequalizer, which it has. Measured on a test clip at 300%: the small high sounds ~3 dB clearer.
-        let d = f(1 + 3 * t), a = f(1.5 + 2.25 * t)
-        return "lavfi=[firequalizer=gain_entry='entry(0,0);entry(4000,0);entry(6000,\(d));entry(9500,\(a));entry(20000,\(a))']"
+        let eq = "lowshelf=f=65:g=" + f1(4 + 14 * t) + ",bass=g=" + f1(4 + 12 * t) + ":f=120,equalizer=f=3000:t=q:w=1:g=" + f1(1 + 3 * t) + ",treble=g=" + f1(1 + 7 * t) + ":f=7000"
+        let comp = "acompressor=threshold=" + f1(-14 - 18 * t) + "dB:ratio=" + f1(2.5 + 5.5 * t) + ":attack=8:release=180:knee=" + f1(4 + 4 * t) + ":makeup=" + f1(1 + 1.5 * t)
+        // the bass and the rest each get their own compressor (split at 200 Hz), then the detail over the upper part
+        let detail = "crystalizer=i=" + f1(1 + 0.75 * t) + ",aexciter=amount=" + f1(1 + 1.5 * t) + ":drive=6:freq=5000,highshelf=f=9500:g=" + f1(1.5 + 2.25 * t)
+        return chain(level, eq, comp, detail)
     }
 
     // v1.17.4: the profile's own Boost (Settings › Sound › Tune your Boost), from the job's be: "b1,…,b7,detail,even" —
     // the seven bands (dB, ±12) as they play at 300%, then Detail and Even out (0–100). At a level every band is
-    // × (level − 100) / 200 (±15 dB at most), so 200% is half and 400% one and a half times; Detail the same way. This
-    // player has no compressor (see above), so Even out isn't heard here: the bands and the detail (more at 6 kHz and in
-    // the air above 9.5 kHz, 3 dB at 50 like Theater at 300%) are one firequalizer. nil = no tuning we can read: Theater.
+    // × (level − 100) / 200 (±15 dB at most), so 200% is half and 400% one and a half times; Detail and Even out the
+    // same way. Then the same split compressor, detail and limiter as Theater (v1.0.125: as on Windows).
+    // nil = no tuning we can read: Theater.
+    static let eqBands = [60, 150, 400, 1000, 2400, 6000, 15000]
     static func tunedFilter(_ level: Int, _ be: String?) -> String? {
         guard level > 100, let be else { return nil }
         let p = be.split(separator: ",", omittingEmptySubsequences: false).map { Double($0) }
         guard p.count == 9, p.allSatisfy({ ($0 ?? .nan).isFinite }) else { return nil }
         let v = p.map { $0 ?? 0 }
         let k = min(1.5, Double(level - 100) / 200)
-        func f(_ x: Double) -> String { String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), x + 0) }
-        let g = (0..<7).map { max(-15, min(15, max(-12, min(12, v[$0])) * k)) }
-        let d = max(0, min(100, v[7])) * k / 100 * 6
-        let air = g[5] + (g[6] - g[5]) * 3500 / 9000   // (the bands' line at 9.5 kHz, between 6 and 15 kHz)
-        let pts: [(Int, Double)] = [(0, g[0]), (60, g[0]), (150, g[1]), (400, g[2]), (1000, g[3]), (2400, g[4]), (6000, g[5] + d), (9500, air + d), (15000, g[6] + d), (20000, g[6] + d)]
-        return "lavfi=[firequalizer=gain_entry='" + pts.map { "entry(\($0.0),\(f($0.1)))" }.joined(separator: ";") + "']"
+        let eq = (0..<7).map { i -> String in
+            let g = f1(max(-15, min(15, max(-12, min(12, v[i])) * k)))
+            return i == 0 ? "lowshelf=f=60:g=" + g : i == 6 ? "highshelf=f=15000:g=" + g : "equalizer=f=\(eqBands[i]):t=q:w=1:g=" + g
+        }.joined(separator: ",")
+        let d = max(0, min(100, v[7])) * k / 100, e = max(0, min(100, v[8])) * k / 100   // (0–1.5 each)
+        // Even out: off at 0 (ratio 1); at 50 (tuned, at 300%) a −18 dB threshold and 5:1
+        let comp = "acompressor=threshold=" + f1(max(-50, -36 * e)) + "dB:ratio=" + f1(min(20, 1 + 8 * e)) + ":attack=8:release=180:knee=" + f1(min(8, 2 + 4 * e)) + ":makeup=" + f1(1 + 1.5 * min(1, e))
+        // Detail: at 50 (tuned, at 300%) about Theater's at 300%
+        let detail = "crystalizer=i=" + f1(3 * d) + ",aexciter=amount=" + f1(4 * d) + ":drive=6:freq=5000,highshelf=f=9500:g=" + f1(6 * d)
+        return chain(level, eq, comp, detail)
+    }
+
+    private static func f1(_ x: Double) -> String { String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), x + 0) }
+    // gain → bands → (bass | rest + detail), each compressed → mixed → limiter at -1.5 dBFS, 4× oversampled → 48 kHz
+    private static func chain(_ level: Int, _ eq: String, _ comp: String, _ detail: String) -> String {
+        let gain = String(format: "%.4f", locale: Locale(identifier: "en_US_POSIX"), Double(level) / 100)
+        return "lavfi=[volume=" + gain + "," + eq + ",acrossover=split=200[apl][aph];[apl]" + comp + "[apcl];[aph]" + comp + "," + detail
+            + "[apch];[apcl][apch]amix=inputs=2:normalize=0,aresample=192000,alimiter=limit=0.84:attack=5:release=60:level=disabled,aresample=48000]"
     }
 
     static func subLook(sc: String?, sb: String?, so: Int) -> [(String, String)] {

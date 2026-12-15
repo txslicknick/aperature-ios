@@ -739,7 +739,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
     @objc private func toggleBoost() { setBoost(volBoost > 100 ? 100 : 150) }
     private func setBoost(_ n: Int) {
         volBoost = n; changedBoost = true
-        mpv?.setString("volume", String(n)); mpv?.setString("af", MPV.theaterFilter(n, eq: job.be))   // (v1.17.4: the profile's tuned Boost)
+        mpv?.setString("volume", "100"); mpv?.setString("af", MPV.theaterFilter(n, eq: job.be))   // (v1.17.4: the profile's tuned Boost; v1.0.125: the gain is in the chain, before its limiter)
         note(n == 100 ? "Boost off" : "Boost \(n)% — theater sound")
         paintBoost()
     }
