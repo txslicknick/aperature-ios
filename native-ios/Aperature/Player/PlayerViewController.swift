@@ -33,6 +33,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
     // v1.0.80 (iOS): system Picture in Picture (PiP.swift) — nil where the device has none (then all as before)
     private var pip: PlayerPiP?
     private let pipButton = UIButton(type: .system)
+    private let castButton = UIButton(type: .system)       // this file on a TV (Chromecast)
     private let pipCover = UIView()
     private var bgPaused = false              // v1.0.80 (iOS): the app went away and the player paused for it (as always)
     private var pipWait: DispatchWorkItem?    // v1.0.80 (iOS): gone to the background: waiting to see PiP start
@@ -281,6 +282,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        layoutAsk()
         videoView.frame = view.bounds
         layerView.frame = videoView.bounds
         pip?.layer.frame = videoView.bounds   // v1.0.80 (iOS): behind the Metal layer, the same size
@@ -329,6 +331,9 @@ final class PlayerViewController: UIViewController, MPVDelegate {
         symbol(pipButton, "pip.enter", 20, "Picture in Picture")   // v1.0.80 (iOS)
         pipButton.addTarget(self, action: #selector(startPiP), for: .touchUpInside)
         pipButton.isHidden = true
+        symbol(castButton, "tv", 18, "Play on a TV")
+        castButton.addTarget(self, action: #selector(castToTV), for: .touchUpInside)
+        castButton.isHidden = job.cs != 1
         symbol(muteButton, "speaker.wave.2.fill", 20, "Mute or unmute")
         muteButton.addTarget(self, action: #selector(toggleMute), for: .touchUpInside)
         symbol(backButton, "gobackward.10", 34, "Back 10 seconds")
@@ -360,9 +365,9 @@ final class PlayerViewController: UIViewController, MPVDelegate {
         slider.addTarget(self, action: #selector(scrubStart), for: .touchDown)
         slider.addTarget(self, action: #selector(scrubMove), for: .valueChanged)
         slider.addTarget(self, action: #selector(scrubEnd), for: [.touchUpInside, .touchUpOutside, .touchCancel])
-        for v in [closeButton, titleLabel, pipButton, tracksButton, audioButton, muteButton, speedButton, boostButton, settingsButton, backButton, playButton, fwdButton, nextButton, slider, timeLabel, leftLabel] as [UIView] { overlay.addSubview(v) }
+        for v in [closeButton, titleLabel, castButton, pipButton, tracksButton, audioButton, muteButton, speedButton, boostButton, settingsButton, backButton, playButton, fwdButton, nextButton, slider, timeLabel, leftLabel] as [UIView] { overlay.addSubview(v) }
         // v1.9.6: glassy round buttons over the picture (the play button the accent), a thicker scrubber
-        for (b, accent) in [(playButton, true), (backButton, false), (fwdButton, false), (closeButton, false), (pipButton, false), (tracksButton, false), (audioButton, false), (muteButton, false), (speedButton, false), (boostButton, false), (settingsButton, false)] {
+        for (b, accent) in [(playButton, true), (backButton, false), (fwdButton, false), (closeButton, false), (castButton, false), (pipButton, false), (tracksButton, false), (audioButton, false), (muteButton, false), (speedButton, false), (boostButton, false), (settingsButton, false)] {
             b.backgroundColor = accent ? UIColor(white: 0.96, alpha: 0.95) : UIColor.white.withAlphaComponent(0.14)
             b.tintColor = accent ? UIColor(red: 0.04, green: 0.05, blue: 0.07, alpha: 1) : .white
             b.layer.cornerCurve = .continuous
@@ -403,7 +408,8 @@ final class PlayerViewController: UIViewController, MPVDelegate {
         titleLabel.frame = CGRect(x: closeButton.frame.maxX + 8, y: closeButton.frame.minY, width: b.width - side - closeButton.frame.maxX - 16, height: 44)
         // v1.0.80 (iOS): the PiP button at the top right, the title making room for it
         pipButton.frame = CGRect(x: b.width - side - 44, y: closeButton.frame.minY, width: 44, height: 44)
-        if !pipButton.isHidden { titleLabel.frame.size.width = max(0, pipButton.frame.minX - 8 - titleLabel.frame.minX) }
+        castButton.frame = pipButton.frame.offsetBy(dx: pipButton.isHidden ? 0 : -52, dy: 0)
+        if let first = [castButton, pipButton].first(where: { !$0.isHidden }) { titleLabel.frame.size.width = max(0, first.frame.minX - 8 - titleLabel.frame.minX) }
         playButton.frame = CGRect(x: b.midX - 40, y: b.midY - 40, width: 80, height: 80)
         backButton.frame = CGRect(x: playButton.frame.minX - 110, y: b.midY - 32, width: 64, height: 64)
         fwdButton.frame = CGRect(x: playButton.frame.maxX + 46, y: b.midY - 32, width: 64, height: 64)
@@ -426,7 +432,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
         timeLabel.frame = CGRect(x: side, y: seekY, width: 64, height: 30)
         leftLabel.frame = CGRect(x: b.width - side - 64, y: seekY, width: 64, height: 30)
         slider.frame = CGRect(x: timeLabel.frame.maxX + 8, y: seekY, width: leftLabel.frame.minX - timeLabel.frame.maxX - 16, height: 30)
-        for b in [playButton, backButton, fwdButton, closeButton, pipButton, tracksButton, audioButton, muteButton, settingsButton] { b.layer.cornerRadius = b.bounds.height / 2 }
+        for b in [playButton, backButton, fwdButton, closeButton, castButton, pipButton, tracksButton, audioButton, muteButton, settingsButton] { b.layer.cornerRadius = b.bounds.height / 2 }
         for b in [speedButton, boostButton] { b.layer.cornerRadius = b.bounds.height / 2 }
         paintBoost()
         skipButton.sizeToFit()
@@ -914,6 +920,34 @@ final class PlayerViewController: UIViewController, MPVDelegate {
         if abs(w - lastWait) >= 2 || (w != lastWait && w <= 4) { lastWait = w; m.setString("cache-pause-wait", String(w)) }
     }
     // the page asks for a lower stream of this episode: the same place, from its new address; it says whether it took
+    // ---- the page's question over the picture (AskCard.swift); the video goes on behind it
+    private var askCard: AskCard?
+    func ask(title: String, text: String, yes: String, no: String, secs: Double, answer: @escaping (String) -> Void) {
+        askCard?.answer("")
+        guard !finished else { answer(""); return }
+        guard !(pip?.isActive ?? false), UIApplication.shared.applicationState == .active, viewIfLoaded?.window != nil else { answer("wait"); return }
+        let c = AskCard(title: title, text: text, yes: yes, no: no, secs: secs) { [weak self] v in
+            self?.askCard = nil
+            answer(v)
+        }
+        askCard = c
+        view.addSubview(c)
+        layoutAsk()
+    }
+    private func layoutAsk() {
+        guard let c = askCard else { return }
+        let b = view.bounds, safe = view.safeAreaInsets, side = max(16, max(safe.left, safe.right) + 8)
+        let w = min(360, b.width - 2 * side), h = c.height(width: w)
+        c.frame = CGRect(x: b.width - side - w, y: min(max(16, safe.top + 6) + 52, max(safe.top, b.height - h - 16)), width: w, height: h)
+        view.bringSubviewToFront(c)
+    }
+    // one of the next episodes is saved on this iPhone now
+    func savedEntry(index i: Int, path: String) {
+        guard let m = mpv, !finished, i > m.playlistPos, i < job.items.count else { return }
+        prefetch?.saved(i)
+        m.replaceEntry(i, path: path, title: job.items[i].t)
+    }
+
     func switchStream(index i: Int, url: String) {
         guard let m = mpv, !finished, i == m.playlistPos, url.hasPrefix("https://") || url.hasPrefix("http://") else { switchSaid?(job.n, i, false, "not now"); return }
         pendingSwitch = (i, Date()); switchCount += 1
@@ -1034,6 +1068,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
     }
     @objc private func stopPiP() { pip?.stop() }
     private func pipWillStart() {
+        askCard?.answer("wait")
         pipWait?.cancel(); pipWait = nil
         layerView.isHidden = true            // (its last picture would show, stale, when PiP ends)
         pipCover.isHidden = false
@@ -1063,6 +1098,9 @@ final class PlayerViewController: UIViewController, MPVDelegate {
 
     // ---- closing: tell Aperature where you stopped
     @objc private func close() { finish(error: false) }
+    // the page (told in what this hands back) asks which TV and carries on there; none picked: this player opens again
+    private var wantCast = false
+    @objc private func castToTV() { wantCast = true; finish(error: false) }
     // v1.0.71 (iOS): another file asked for while this one is up (a second tap on Play, a link from Safari): this player
     // closes properly first — reported, mpv destroyed — and `then` runs once it is off screen. (It used to be dismissed
     // with no finish: its mpv kept playing, heard under the new one, with its timers and prefetch left running.)
@@ -1077,6 +1115,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
         // (the sleep timer's question on screen: it goes first, so the player itself closes)
         if let a = askAlert, a.presentingViewController != nil { askAlert = nil; askUntil = nil; a.dismiss(animated: false) { [weak self] in self?.finish(error: error) }; return }
         finished = true
+        askCard?.answer("")
         hideTimer?.invalidate()
         sleepTimer?.invalidate()
         prefetch?.stop()
@@ -1088,6 +1127,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
         pipWait?.cancel(); pipWait = nil   // v1.0.80 (iOS)
         if let since = stallSince { stallSecs += Date().timeIntervalSince(since); stallSince = nil }
         var result = PlayResult(n: job.n, i: m?.playlistPos ?? 0, p: sleepReset ? 0 : Int(m?.position ?? 0), d: Int(m?.duration ?? 0), e: error ? 1 : 0, sd: sd, sk: skipSecs, bw: bwN > 0 ? Int(bwSum / Double(bwN)) : 0, st: stalls, pa: pickedAudio, ps: pickedSub, nx: wantNext, an: changedAuto ? (autoplay ? 1 : 0) : nil, vb: changedBoost ? volBoost : nil, so: changedOpacity ? subOpacity : nil, sl: slowHeight, cm: Int((m?.maxBytes ?? 0) >> 20), cf: Int((m?.freeAtStart ?? 0) >> 30), ch: capHits, zz: sleepReset ? 1 : 0, wl: wrongLen ? 1 : 0, w: finishedIdx.sorted())
+        result.ca = wantCast ? 1 : 0
         result.ms = startMs; result.bs = Int(stallSecs.rounded()); result.vc = videoCodec; result.ac = audioCodec; result.fm = fileKind
         result.fs = fileBytes; result.vh = videoHeight; result.sw = switchCount; result.rt = usedPC ? "home-pc" : "direct"
         if wantNext > 0, let at = sleepAt { Self.carriedSleep = (at: at, handedAt: Date()) } else { Self.carriedSleep = nil }   // v1.0.71 (iOS)

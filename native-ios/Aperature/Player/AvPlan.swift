@@ -5,7 +5,7 @@
 // menus always wins. After start: the chosen subtitles judged by their data every 5 s of playing (none, past the end,
 // not the plan's language, or none around now while another of the plan's tracks has dialogue right there) -> the next
 // one, at most once a minute; a quiet scene is never a reason.
-// (The same rules as Aperature for Windows' AvPlan.cs and the server's netlify/lib/avplan.mjs.)
+// (The same rules as Aperature for Windows' AvPlan.cs and the server's core/avplan.mjs.)
 import Foundation
 
 final class AvPlanner {
@@ -107,7 +107,7 @@ final class AvPlanner {
         _ = pick(m, order, from: at + 1, why: why)
     }
 
-    // ---- the same rules as the server's netlify/lib/avplan.mjs (subHealth, refMins) and the page's js/logic.js
+    // ---- the same rules as the server's core/avplan.mjs (subHealth, refMins) and the page's js/logic.js
     private static func nums(_ v: Any?) -> [Double]? { (v as? [Any]).map { $0.map { ($0 as? NSNumber)?.doubleValue ?? 0 } } }
     private static func sameLang(_ a: String, _ b: String) -> Bool {
         let two = ["eng": "en", "jpn": "ja", "spa": "es", "fre": "fr", "fra": "fr", "ger": "de", "deu": "de", "ita": "it", "por": "pt", "kor": "ko", "chi": "zh", "zho": "zh", "rus": "ru", "ara": "ar", "hin": "hi"]
