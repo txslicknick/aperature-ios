@@ -7,9 +7,10 @@ options:
     iOS: "16.0"
   createIntermediateGroups: true
 packages:
+  # v1.0.125: MPVKit 1.0.0's package with our own mpv and FFmpeg (FFmpeg's limiter and compressor added, for Boost):
+  # MPVKit/Package.swift, built by the public repo's workflow "MPVKit (Boost filters)"
   MPVKit:
-    url: https://github.com/mpvkit/MPVKit.git
-    exactVersion: 1.0.0
+    path: MPVKit
 targets:
   Aperature:
     type: application
@@ -41,7 +42,8 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: com.txslicknick.aperature.player
             CFBundleURLSchemes: [aperature-player]
-        NSLocalNetworkUsageDescription: Aperature finds your Roku on this Wi-Fi, and plays files through your PC when it is on the same Wi-Fi.
+        NSLocalNetworkUsageDescription: Aperature finds your Roku, Chromecast or TV on this Wi-Fi, and plays files through your PC when it is on the same Wi-Fi.
+        NSBonjourServices: [_googlecast._tcp]
         # v1.0.58: the site's service worker runs only in an "app-bound" web view, and it's what opens Aperature (and the
         # saved chapters) with no network. The page can only go to these sites; every other one opens outside it. The same
         # list as appBoundSites in WebScreen.swift (at most 10).

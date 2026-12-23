@@ -22,6 +22,7 @@ struct WebScreen: UIViewControllerRepresentable {
 final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     private var web: WKWebView!
     private var player: PlayerViewController?
+    private let cast = Cast()
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
@@ -30,14 +31,17 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.allowsPictureInPictureMediaPlayback = true
-        config.applicationNameForUserAgent = "AperatureApp/1.0 Mobile/15E148 Safari/604.1"
+        // v1.0.124: the app's own version (1.0.<build>), so its play reports say which build played (it was always "1.0")
+        let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0"
+        config.applicationNameForUserAgent = "AperatureApp/\(ver) Mobile/15E148 Safari/604.1"
         config.websiteDataStore = .default()
         config.limitsNavigationsToAppBoundDomains = true   // v1.0.58: turns the service worker on (offline opening)
         let ucc = WKUserContentController()
         ucc.add(WeakHandler(self), name: "aperature")
         ucc.addScriptMessageHandler(ChapterStore.shared, contentWorld: .page, name: "apStore")   // v1.0.58: saved chapters, in the app's own storage
         // v1.12: what this app can do (the page saves downloads through the app when it can)
-        ucc.addUserScript(WKUserScript(source: "window.__apCaps = { download: 1, theater: 1, avplan: 1, chapterStore: 1, auth: 1, net: 1, switchStream: 1, dlGate: 1 }; window.__apNative = 'ios';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        // (cast: 1 turns casting on; left out until it has been tried on a real Chromecast)
+        ucc.addUserScript(WKUserScript(source: "window.__apCaps = { download: 1, theater: 1, avplan: 1, chapterStore: 1, auth: 1, net: 1, switchStream: 1, dlGate: 1, ask: 1 }; window.__apNative = 'ios';", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.userContentController = ucc
 
         web = WKWebView(frame: .zero, configuration: config)
@@ -53,6 +57,10 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         web.load(URLRequest(url: siteURL))
         // a notification tapped: its page here
         Notifier.shared.onOpen = { [weak self] u in self?.web.load(URLRequest(url: u)) }
+        cast.tell = { [weak self] m in
+            guard let data = try? JSONSerialization.data(withJSONObject: [m]), let arr = String(data: data, encoding: .utf8) else { return }
+            self?.web.evaluateJavaScript("window.__apCast && window.__apCast(\(arr)[0])", completionHandler: nil)
+        }
         IncomingLink.shared.handler = { [weak self] link in self?.playIncoming(link) }
         // v1.0.59: may the page's automatic downloads run now? (Wi-Fi, charging or over half, not Low Power Mode)
         DlGate.shared.changed = { [weak self] in self?.tellDlGate(); if !DlGate.shared.ok { Downloads.shared.pauseAuto() } }
@@ -103,6 +111,19 @@ final class WebViewController: UIViewController, WKScriptMessageHandler, WKNavig
         case "avplan":   // the audio/subtitle plan for an episode (AvPlan.swift)
             guard let p = player, let n = body["n"] as? String, n == p.jobId, let plan = body["plan"] as? [String: Any] else { return }
             p.setPlan(index: (body["i"] as? NSNumber)?.intValue ?? 0, plan: plan)
+        case "ask":   // a question over the picture (the downtime downloads): "yes", "no", "" (no answer) or "wait" (not on screen now)
+            let id = body["id"] as? String ?? ""
+            let say: (String) -> Void = { [weak self] v in
+                guard let d = try? JSONSerialization.data(withJSONObject: [id, v]), let arr = String(data: d, encoding: .utf8) else { return }
+                self?.web.evaluateJavaScript("window.__apAnswer && window.__apAnswer(...\(arr))", completionHandler: nil)
+            }
+            guard let p = player else { say(""); return }
+            p.ask(title: body["title"] as? String ?? "", text: body["text"] as? String ?? "", yes: body["yes"] as? String ?? "", no: body["no"] as? String ?? "", secs: (body["secs"] as? NSNumber)?.doubleValue ?? 90, answer: say)
+        case "saved":   // one of the next episodes has been saved on this iPhone since: the player's list gets the file
+            guard let p = player, let n = body["n"] as? String, n == p.jobId, let id = body["id"] as? String, let f = Downloads.file(id: id) else { return }
+            p.savedEntry(index: (body["i"] as? NSNumber)?.intValue ?? -1, path: f.path)
+        case "cast":   // Cast.swift: a TV this app talks to for the page
+            cast.handle(body)
         case "roku-open":
             RokuLauncher.open(typed: body["host"] as? String) { [weak self] r in
                 guard let data = try? JSONEncoder().encode(r), let json = String(data: data, encoding: .utf8) else { return }

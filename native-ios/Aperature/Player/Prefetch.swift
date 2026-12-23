@@ -49,6 +49,12 @@ final class Prefetch: NSObject, URLSessionDownloadDelegate {
         try? FileManager.default.createDirectory(at: Prefetch.dir, withIntermediateDirectories: true)
     }
 
+    // (an episode the page's own download has saved meanwhile: this one isn't needed)
+    func saved(_ k: Int) {
+        started.insert(k)
+        if index == k { task?.cancel(); task = nil; index = -1 }
+    }
+
     // every second (the player's timer): pause for what's playing; start the next one when nothing else is
     func tick() {
         guard let m = mpv, !stopped else { return }

@@ -30,6 +30,7 @@ struct PlayJob: Decodable {
     let rb: String?             // v1.10.1: this account's PC on the home network ("http://<ip>:<port>/b/<key>"): files come through it
     var ml: Int? = nil          // v1.16.22: the longest an episode's file can be (seconds): a far longer one is another video
     var sm: Int? = nil          // v1.17.23: subtitles in the audio's language, following it (1)
+    var cs: Int? = nil          // this file can go to a TV: the Cast button shows (1)
 
     // v1.10.1: the same job with every file coming through the PC (when it answers on this Wi-Fi, within a second and a half)
     func throughPC(_ done: @escaping (PlayJob) -> Void) {
@@ -48,7 +49,7 @@ struct PlayJob: Decodable {
                 return Item(u: rb + "/f/" + PlayJob.relayId(it.u) + "?u=" + enc, s: it.s, t: it.t, c: it.c)
             }
             var j = PlayJob(v: self.v, n: self.n, t: self.t, items: items, sl: self.sl, al: self.al, sk: self.sk, sd: self.sd, sc: self.sc, sb: self.sb, ss: self.ss, so: self.so, an: self.an, rb: self.rb)
-            j.vb = self.vb; j.be = self.be; j.sa = self.sa; j.aa = self.aa; j.ml = self.ml
+            j.vb = self.vb; j.be = self.be; j.sa = self.sa; j.aa = self.aa; j.ml = self.ml; j.cs = self.cs
             DispatchQueue.main.async { done(j) }
         }.resume()
     }
@@ -99,6 +100,7 @@ struct PlayJob: Decodable {
         }, sl: job.sl, al: job.al, sk: job.sk, sd: job.sd, sc: job.sc, sb: job.sb, ss: job.ss, so: job.so, an: job.an, rb: job.rb)
         job.vb = orig.vb; job.be = orig.be; job.sa = orig.sa; job.aa = orig.aa   // (v1.14.0: Boost and the languages came through too; v1.17.4: and the tuned Boost)
         job.sm = orig.sm   // v1.17.23
+        job.cs = orig.cs
         job.ml = orig.ml   // v1.0.71 (iOS): the longest an episode can be was dropped here, so v1.16.22's "another video" check never ran
         return job.items.isEmpty ? nil : job
     }
@@ -108,7 +110,7 @@ struct PlayJob: Decodable {
 // file silently didn't play. Whole-number fields take a fractional number (rounded), a numeric string or a bool; an
 // optional field of the wrong type is left out. Only n and items must be right.
 extension PlayJob {
-    private enum CodingKeys: String, CodingKey { case v, n, t, items, sl, al, sk, sd, sc, sb, ss, so, an, vb, be, sa, aa, rb, ml, sm }
+    private enum CodingKeys: String, CodingKey { case v, n, t, items, sl, al, sk, sd, sc, sb, ss, so, an, vb, be, sa, aa, rb, ml, sm, cs }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -134,6 +136,7 @@ extension PlayJob {
                   sc: str(.sc), sb: str(.sb), ss: str(.ss), so: int(.so), an: int(.an), vb: int(.vb), be: str(.be),
                   sa: str(.sa), aa: str(.aa), rb: str(.rb), ml: int(.ml))
         self.sm = int(.sm)
+        self.cs = int(.cs)
     }
 }
 
@@ -151,6 +154,7 @@ struct PlayResult: Encodable {
     let pa: String?             // v1.9.7: audio picked by hand (a language code): the show's from now on
     let ps: String?             // v1.9.7: subtitles picked by hand (a code; "-" = off)
     var nx: Int = 0
+    var ca: Int = 0             // 1 = the Cast button: the page asks which TV and carries on there
     var an: Int? = nil          // v1.12.5: changed in the player's Settings (nil = not changed): autoplay 0 / 1
     var vb: Int? = nil          // v1.12.12: volume boost picked in the player (%; nil = not changed)
     var so: Int? = nil          //          and subtitle opacity (%)             // v1.12.3: 1 = Next pressed on the last one, 2 = the last one ended: Aperature plays the next episode
