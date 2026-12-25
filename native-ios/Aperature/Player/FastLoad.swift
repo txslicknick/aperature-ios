@@ -31,6 +31,20 @@ enum FastLoad {
     /// The app is back in front: the listener is open again if iOS took it away (same port when it can).
     static func wake() { core.wake() }
 
+    // ---- "too many requests" (429, or a 503 that says when to come back) — as Windows v1.0.108
+    // The same file is asked for again after 2, 4, 8 and 16 s, or when its server says (Retry-After), 30 s in all; past
+    // that the player hears it, and nothing asks that server for this file again for 15 s. mpv waits up to 60 s.
+    static let busyBudget = 30.0, busyRest = 15.0
+    /// Seconds until the next ask (asked: how often it was refused, waited: seconds so far, after: the server's
+    /// Retry-After); nil: enough.
+    static func busyWait(asked: Int, waited: Double, after: Double?) -> Double? {
+        let s = after.map { max(1, $0) } ?? 2 * pow(2, Double(min(asked, 10)))
+        return waited + s > busyBudget ? nil : s
+    }
+    /// Is this address's file waiting for its server / did its server just refuse it for good.
+    static func waiting(_ mapped: String) -> Bool { core.source(mapped) { $0.waitTo > Date() } }
+    static func wasBusy(_ mapped: String) -> Bool { core.source(mapped) { $0.restTo > Date() } }
+
     fileprivate static let core = FLCore()
 }
 
@@ -43,10 +57,39 @@ fileprivate final class FLSource {
     var conns = FastLoad.connections   // (fewer when the server says too many)
     var probed = false
     var probing = false
-    var waiters: [(String?) -> Void] = []
+    var waiters: [(client: FLClient, then: (String?) -> Void)] = []
     var head: Data?                 // (the file's first piece, fetched with the first look at it)
     var failure: String?            // (the server wouldn't answer: why)
+    // (its server is busy: refused so often and waited so long in a row; nothing asks before waitTo; past its waits it's
+    // refused at once until restTo)
+    var asked = 0, waited = 0.0
+    var waitTo = Date.distantPast, restTo = Date.distantPast
     init(url: URL) { self.url = url }
+
+    // refused as busy: the seconds to wait, or nil when that was the last time
+    func busy(_ resp: HTTPURLResponse) -> Double? {
+        let left = waitTo.timeIntervalSinceNow
+        if left > 0 { return left }          // (another piece was told so already: the same wait)
+        if restTo > Date() { return nil }
+        guard let s = FastLoad.busyWait(asked: asked, waited: waited, after: FLSource.retryAfter(resp)) else {
+            restTo = Date().addingTimeInterval(FastLoad.busyRest)
+            asked = 0; waited = 0
+            return nil
+        }
+        asked += 1; waited += s
+        waitTo = Date().addingTimeInterval(s)
+        return s
+    }
+    func answered() { asked = 0; waited = 0 }
+
+    static func isBusy(_ r: HTTPURLResponse) -> Bool { r.statusCode == 429 || (r.statusCode == 503 && r.value(forHTTPHeaderField: "Retry-After") != nil) }
+    static func retryAfter(_ r: HTTPURLResponse) -> Double? {
+        guard let v = r.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespaces) else { return nil }
+        if let n = Double(v), n.isFinite { return max(0, n) }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone(identifier: "GMT"); f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return f.date(from: v).map { max(0, $0.timeIntervalSinceNow) }
+    }
 }
 
 // ---- one request to a file's server (URLSession, streamed through FLCore's delegate)
@@ -273,6 +316,9 @@ fileprivate final class FLPump {
 
     private func attempt(_ k: Int, _ n: Int) {
         guard !finished else { return }
+        // (one piece told to wait holds the others too)
+        let left = src.waitTo.timeIntervalSinceNow
+        if left > 0 { core.q.asyncAfter(deadline: .now() + left + 0.01) { [weak self] in self?.attempt(k, n) }; return }
         let (a, b) = bounds(k)
         let at = FLAttempt(want: Int(b - a + 1))
         attempts[k] = at
@@ -282,7 +328,8 @@ fileprivate final class FLPump {
             guard let self, let at, !at.settled else { return false }
             guard let resp else { self.failed(k, n, at, "no answer"); return false }
             let code = resp.statusCode
-            if code == 429 || code == 503 { self.src.conns = max(1, self.src.conns - 1); self.failed(k, n, at, "busy \(code)"); return false }
+            if FLSource.isBusy(resp) { self.src.conns = max(1, self.src.conns - 1); self.busy(k, n, at, resp); return false }
+            if code == 503 { self.src.conns = max(1, self.src.conns - 1); self.failed(k, n, at, "busy \(code)"); return false }
             if code != 206 { self.failed(k, n, at, "no piece: \(code)"); return false }
             if let cr = FLCore.contentRange(resp.value(forHTTPHeaderField: "Content-Range")), cr.from != a {
                 self.failed(k, n, at, "wrong piece: \(cr.from)"); return false
@@ -298,6 +345,7 @@ fileprivate final class FLPump {
             if let err { self.failed(k, n, at, err.localizedDescription); return }
             if at.buf.count != at.want { self.failed(k, n, at, "short piece \(at.buf.count)/\(at.want)"); return }
             at.settled = true
+            self.src.answered()
             let data = at.buf
             at.buf = Data()
             at.fetch = nil
@@ -312,6 +360,17 @@ fileprivate final class FLPump {
             at.fetch?.cancel()
             self.failed(k, n, at, "timed out")
         }
+    }
+
+    // its server is busy: the same piece after the wait (four quick asks, 4 s, broke the play off), or the answer stops
+    private func busy(_ k: Int, _ n: Int, _ at: FLAttempt, _ resp: HTTPURLResponse) {
+        guard !at.settled else { return }
+        at.settled = true
+        at.buf = Data()
+        at.fetch = nil
+        attempts[k] = nil
+        guard !finished else { return }
+        if src.busy(resp) != nil { attempt(k, n) } else { abort() }
     }
 
     // a piece that didn't come: asked for again (4 tries, the slot kept), then the answer stops there
@@ -417,6 +476,16 @@ fileprivate final class FLCore: @unchecked Sendable {
     func isMapped(_ url: String) -> Bool {
         let p = q.sync { port }
         return p > 0 && url.hasPrefix("http://127.0.0.1:\(p)/f/")
+    }
+
+    // (the file behind an address of ours; false when it isn't one)
+    func source(_ mapped: String, _ what: (FLSource) -> Bool) -> Bool {
+        q.sync {
+            guard port > 0, mapped.hasPrefix("http://127.0.0.1:\(port)/f/") else { return false }
+            let parts = mapped.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count > 4, let src = sources[String(parts[4])] else { return false }
+            return what(src)
+        }
     }
 
     func wake() {
@@ -628,7 +697,7 @@ fileprivate final class FLCore: @unchecked Sendable {
             c.finish(keep: false)
             return
         }
-        probe(src) { [weak self, weak c] failure in
+        probe(src, c) { [weak self, weak c] failure in
             guard let self, let c, !c.dead else { return }
             self.answer(req, src, c, failure)
         }
@@ -638,7 +707,8 @@ fileprivate final class FLCore: @unchecked Sendable {
         // the file's server didn't answer at all: say so (mpv then knows at once), not an empty connection
         if let failure {
             let msg = Data("The file's server didn't answer: \(failure)".utf8)
-            c.send(Data("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: \(msg.count)\r\nConnection: close\r\n\r\n".utf8))
+            let status = src.restTo > Date() ? "429 Too Many Requests" : "502 Bad Gateway"   // (busy: said as it is)
+            c.send(Data("HTTP/1.1 \(status)\r\nContent-Type: text/plain\r\nContent-Length: \(msg.count)\r\nConnection: close\r\n\r\n".utf8))
             c.send(msg)
             c.finish(keep: false)
             return
@@ -676,20 +746,32 @@ fileprivate final class FLCore: @unchecked Sendable {
 
     // the server's answer to the file's first piece: does it send pieces, how long is the file — and the piece itself
     // (one trip to the server fewer before it starts)
-    private func probe(_ src: FLSource, _ then: @escaping (String?) -> Void) {
+    private func probe(_ src: FLSource, _ c: FLClient, _ then: @escaping (String?) -> Void) {
+        if src.restTo > Date() { then("HTTP 429"); return }   // (mpv asking again right after the last wait)
         if src.probed { then(nil); return }
-        src.waiters.append(then)
+        src.waiters.append((c, then))
         if src.probing { return }
         src.probing = true
+        look(src)
+    }
+
+    private func look(_ src: FLSource) {
         let pr = FLProbe()
         var r = request(src.url)
         r.setValue("bytes=0-\(FastLoad.firstPiece - 1)", forHTTPHeaderField: "Range")
         pr.fetch = fetch(r, onResponse: { [weak self] resp in
             guard let self else { return false }
             guard let resp else { src.failure = "no answer"; self.probed(src, pr); return false }
+            if FLSource.isBusy(resp), let s = src.busy(resp) {
+                pr.done = true
+                pr.fetch = nil
+                self.lookAgain(src, Date().addingTimeInterval(s))
+                return false
+            }
             if let ct = resp.value(forHTTPHeaderField: "Content-Type"), !ct.isEmpty { src.type = ct }
             if resp.statusCode == 206, let cr = FLCore.contentRange(resp.value(forHTTPHeaderField: "Content-Range")), cr.from == 0, cr.total > 0 {
                 src.ranges = true
+                src.answered()
                 src.length = cr.total
                 pr.want = Int(min(Int64(FastLoad.firstPiece), cr.total))
                 pr.buf.reserveCapacity(pr.want)
@@ -727,6 +809,15 @@ fileprivate final class FLCore: @unchecked Sendable {
         }
     }
 
+    // (every player that asked went away meanwhile: its server isn't asked again)
+    private func lookAgain(_ src: FLSource, _ at: Date) {
+        src.waiters.removeAll { $0.client.dead }
+        if src.waiters.isEmpty { src.probing = false; src.waitTo = .distantPast; src.answered(); return }
+        let left = at.timeIntervalSinceNow
+        if left <= 0 { look(src); return }
+        q.asyncAfter(deadline: .now() + min(left, 0.25)) { [weak self] in self?.lookAgain(src, at) }
+    }
+
     private func probed(_ src: FLSource, _ pr: FLProbe) {
         guard !pr.done else { return }
         pr.done = true
@@ -738,7 +829,7 @@ fileprivate final class FLCore: @unchecked Sendable {
         if failure != nil { src.probed = false; src.failure = nil }   // (asked again next time — it may be back)
         let w = src.waiters
         src.waiters = []
-        w.forEach { $0(failure) }
+        w.forEach { $0.then(failure) }
     }
 
     // a server that doesn't send pieces: straight through, one connection (what mpv did by itself)

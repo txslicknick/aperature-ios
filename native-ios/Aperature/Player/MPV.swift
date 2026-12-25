@@ -39,6 +39,7 @@ protocol MPVDelegate: AnyObject {
     func mpvBuffering(_ buffering: Bool)
     func mpvFile(_ index: Int)
     func mpvEnded(error: Bool)
+    func mpvBusy()          // (the file's server asked for a moment: it's asked again shortly)
 }
 
 final class MPV {
@@ -73,6 +74,12 @@ final class MPV {
     private static let loaderLock = NSLock()
     private static var fallbacks = 0
     private static var loaderOffNow = false
+    private var directLive = -1    // (the entry now trying its own address)
+    private var replay: Int64 = 0  // (mpv's own number of the entry being waited for — see `playAgain`; 0: none)
+    #if PLAYER_TEST
+    static var testOptions: [(String, String)] = []
+    static func resetLoader(off: Bool = false) { loaderLock.lock(); fallbacks = 0; loaderOffNow = off; loaderLock.unlock() }
+    #endif
     static var loaderOff: Bool { loaderLock.lock(); defer { loaderLock.unlock() }; return loaderOffNow }
 
     init(layer: MetalLayer, job: PlayJob) {
@@ -141,8 +148,12 @@ final class MPV {
         opt("volume-max", "400"); if let vb = job.vb, vb > 100, vb <= 400 { opt("af", MPV.theaterFilter(vb, eq: job.be)) }   // v1.13.2: Boost's theater sound (v1.17.4: or the profile's own; v1.0.125: its gain is in the chain, mpv's volume stays 100)
         opt("keep-open", job.an == 0 ? "always" : "yes");   // (v1.12.5: autoplay off: each episode stops at its end) opt("idle", "yes"); opt("ytdl", "no"); opt("input-default-bindings", "no")
         opt("audio-client-name", "Aperature")
+        #if PLAYER_TEST
+        for (k, v) in MPV.testOptions { opt(k, v) }   // (../../PlayerListTest: no screen, no sound)
+        #endif
         mpv_request_log_messages(h, "no")
         mpv_initialize(h)
+        mpv_hook_add(h, 1, "on_load", 50)   // (see `direct`)
         mpv_observe_property(h, 1, "time-pos", MPV_FORMAT_DOUBLE)
         mpv_observe_property(h, 2, "duration", MPV_FORMAT_DOUBLE)
         mpv_observe_property(h, 3, "pause", MPV_FORMAT_FLAG)
@@ -163,11 +174,18 @@ final class MPV {
             command(["loadfile", mapUrl?(it.u) ?? it.u, i == 0 ? "replace" : "append", "-1", o.joined(separator: ",")])   // (v1.0.80 (iOS): through FastLoad)
         }
         // v1.0.80 (iOS): nothing shown 20 s after an entry started through the loader: from its own address instead
-        if mapUrl != nil {
+        // (and with a server that asked for a moment, the wait is the loader's: it's said on the picture)
+        do {
             let t = DispatchSource.makeTimerSource(queue: queue)
             t.schedule(deadline: .now() + 5, repeating: 5)
             t.setEventHandler { [weak self] in
-                guard let self, self.handle != nil, !self.halted, !self.entryPlayed, let s = self.startedAt, Date().timeIntervalSince(s) > 20 else { return }
+                guard let self, self.handle != nil, !self.halted, !self.entryPlayed, let s = self.startedAt else { return }
+                if FastLoad.waiting(self.getString("path") ?? "") {
+                    self.startedAt = Date()
+                    DispatchQueue.main.async { self.delegate?.mpvBusy() }
+                    return
+                }
+                guard self.mapUrl != nil, Date().timeIntervalSince(s) > 20 else { return }
                 self.startedAt = nil
                 _ = self.direct(self.playlistPos)
             }
@@ -177,22 +195,51 @@ final class MPV {
     }
 
     // v1.0.80 (iOS): entry i once more, straight from its own address, where it is in the playlist (on `queue`)
+    // As Windows v1.0.108: by the time an entry's end reached us, mpv was already opening the next one. Putting the entry
+    // back in the list then didn't play it ("insert-at-play" only plays when nothing is), so the next episode failed the
+    // same way, and the next, down to the last. Now mpv asks before it opens any entry (its on_load hook) and is answered
+    // in turn, after the end of the one before: an episode played again, or a stop, comes before the next is asked for.
     private func direct(_ i: Int) -> Bool {
-        guard mapUrl != nil, i >= 0, i < job.items.count, i < directTried.count, !directTried[i] else { return false }
-        directTried[i] = true
-        MPV.loaderLock.lock()
-        MPV.fallbacks += 1
-        if MPV.fallbacks >= 2 { MPV.loaderOffNow = true }
-        MPV.loaderLock.unlock()
+        guard i >= 0, i < job.items.count, i < directTried.count, !directTried[i] else { return false }
         let it = job.items[i]
-        var o: [String] = []
-        let pos = position
-        if i == 0, let s = it.s, s > 0, pos < 1 { o.append("start=\(Int(s))") }
-        else if pos > 1 { o.append("start=\(Int(pos))") }
-        if let t = it.t, !t.isEmpty { o.append("force-media-title=%\(t.utf8.count)%\(t)") }
-        command(["loadfile", it.u, "insert-at-play", String(i), o.joined(separator: ",")])
-        command(["playlist-remove", String(i + 1)])
+        let other: String
+        if let mapUrl {
+            // (a server that says it's busy had its waits in the loader already: asking it another way only adds to it)
+            if rerouted == nil && FastLoad.wasBusy(mapUrl(it.u)) { return false }
+            other = it.u
+        } else {
+            // (the loader stepped aside this session: the other way is through it — it waits for a busy server, mpv doesn't)
+            if let rb = job.rb, !rb.isEmpty, it.u.hasPrefix(rb) { return false }
+            other = FastLoad.map(it.u)
+            if other == it.u { return false }   // (a file on this iPhone: there is no other way)
+        }
+        directTried[i] = true
+        // (only a file that then plays from its own address counts against the loader, as Windows v1.0.100: a dead link
+        // isn't the loader's fault — see PLAYBACK_RESTART)
+        directLive = mapUrl != nil ? i : -1
+        rerouted = nil   // (a lower stream that wouldn't play: this is the way back, not the switch)
+        put(i, other, from: position > 1 ? position : (it.s ?? 0))
         return true
+    }
+    // entry i from this address, from this second, playing now
+    private func put(_ i: Int, _ url: String, from: Double) {
+        var o: [String] = []
+        if from > 0 { o.append("start=\(Int(from))") }
+        if let t = job.items[i].t, !t.isEmpty { o.append("force-media-title=%\(t.utf8.count)%\(t)") }
+        command(["loadfile", url, "insert-at", String(i), o.joined(separator: ",")])
+        playAgain(i)
+        command(["playlist-remove", String(i + 1)])
+    }
+    // entry i, when mpv may be on another one by now: what that one says until i starts isn't i's
+    private func playAgain(_ i: Int) {
+        replay = Int64(getString("playlist/\(i)/id") ?? "") ?? 0
+        command(["playlist-play-index", String(i)])
+    }
+    // it won't play: mpv stops, nothing more is taken from it, and the screen hears it. The list stays, for `reroute`.
+    private func giveUp() {
+        halted = true
+        command(["stop", "keep-playlist"])
+        DispatchQueue.main.async { self.delegate?.mpvEnded(error: true) }
     }
 
     // v1.0.58: entry i from another address (this account's PC, or back to the source), where it is — also after mpv gave
@@ -202,13 +249,9 @@ final class MPV {
             guard let self, self.handle != nil, i >= 0, i < self.job.items.count else { return }
             self.halted = false
             self.entryPlayed = false
-            var o: [String] = []
-            if pos > 1 { o.append("start=\(Int(pos))") }
-            if let t = self.job.items[i].t, !t.isEmpty { o.append("force-media-title=%\(t.utf8.count)%\(t)") }
             let u = viaPC ? url : (self.mapUrl?(url) ?? url)
             self.rerouted = u
-            self.command(["loadfile", u, "insert-at-play", String(i), o.joined(separator: ",")])
-            self.command(["playlist-remove", String(i + 1)])
+            self.put(i, u, from: pos > 1 ? pos : 0)   // (it was added the way `direct` was: the next episode played instead)
         }
     }
     // when the last jump was (a load right after one is the jump, not a stop to load)
@@ -356,7 +399,7 @@ final class MPV {
                     let data = prop.data
                     switch (name, prop.format) {
                     case ("time-pos", MPV_FORMAT_DOUBLE):
-                        if !self.halted {
+                        if !self.halted && self.replay == 0 {
                             if let d = data { self.position = d.assumingMemoryBound(to: Double.self).pointee; self.everPlayed = true; self.entryPlayed = true }
                             let p = self.position, du = self.duration
                             DispatchQueue.main.async { self.delegate?.mpvTime(p, du) }
@@ -373,7 +416,7 @@ final class MPV {
                         // v1.0.71 (iOS): a new entry starts from nothing — the last one's time and length stayed until the
                         // new file's first time-pos (closing then saved the new episode at the old one's position; the
                         // stuck-loading check "kicked" the new file to the old one's time)
-                        if let d = data, !self.halted {
+                        if let d = data, !self.halted, self.replay == 0 {
                             let i = Int(d.assumingMemoryBound(to: Int64.self).pointee)
                             if i >= 0 {
                                 if i != self.playlistPos { self.position = 0; self.duration = 0 }
@@ -390,9 +433,7 @@ final class MPV {
                         if v && !self.hasNext && !self.halted {
                             let p = self.position, d = self.duration
                             if d > 120 && p >= 0 && p < d - 90 && p < d * 0.9 {
-                                self.halted = true
-                                self.command(["stop"])
-                                DispatchQueue.main.async { self.delegate?.mpvEnded(error: true) }
+                                self.giveUp()
                             } else {
                                 DispatchQueue.main.async { self.delegate?.mpvEnded(error: false) }
                             }
@@ -410,13 +451,29 @@ final class MPV {
                     // v1.0.71 (iOS): each entry starts unplayed the moment mpv starts it (the playlist-pos change can land
                     // after this entry has already ended)
                     if self.halted { break }
+                    if self.replay != 0 {
+                        let id = e.data.map { $0.assumingMemoryBound(to: mpv_event_start_file.self).pointee.playlist_entry_id } ?? 0
+                        // (or the one mpv is on now: Next was pressed meanwhile)
+                        if id != self.replay && self.getString("playlist/\(self.getString("playlist-pos") ?? "-1")/id") != String(id) { break }
+                        self.replay = 0
+                    }
                     self.entryPlayed = false
                     self.startedAt = Date()   // v1.0.80 (iOS)
                     if let s = self.getString("playlist-pos"), let i = Int(s), i >= 0, i != self.playlistPos {
                         self.playlistPos = i; self.position = 0; self.duration = 0
                     }
+                case MPV_EVENT_HOOK:
+                    if let raw = e.data { mpv_hook_continue(h, raw.assumingMemoryBound(to: mpv_event_hook.self).pointee.id) }
+                case MPV_EVENT_PLAYBACK_RESTART:
+                    if self.directLive >= 0 && self.directLive == self.playlistPos && !self.halted {
+                        self.directLive = -1
+                        MPV.loaderLock.lock()
+                        MPV.fallbacks += 1
+                        if MPV.fallbacks >= 2 { MPV.loaderOffNow = true }
+                        MPV.loaderLock.unlock()
+                    }
                 case MPV_EVENT_END_FILE:
-                    if let raw = e.data, !self.halted {
+                    if let raw = e.data, !self.halted, self.replay == 0 {
                         let end = raw.assumingMemoryBound(to: mpv_event_end_file.self).pointee
                         // v1.0.71 (iOS): an entry that won't load stops here with its error. Before, only when nothing had
                         // ever played and it was the last: a later episode that failed was skipped silently (mpv went on
@@ -426,9 +483,7 @@ final class MPV {
                         if end.reason == MPV_END_FILE_REASON_ERROR && !self.entryPlayed && self.direct(self.playlistPos) {
                             // (playing again from its own address)
                         } else if end.reason == MPV_END_FILE_REASON_ERROR && !self.entryPlayed {
-                            self.halted = true
-                            self.command(["stop"])
-                            DispatchQueue.main.async { self.delegate?.mpvEnded(error: true) }
+                            self.giveUp()
                         } else if end.reason == MPV_END_FILE_REASON_ERROR
                                     || (end.reason == MPV_END_FILE_REASON_EOF && !self.entryPlayed)
                                     || (end.reason == MPV_END_FILE_REASON_EOF && self.duration > 120 && self.position >= 0 && self.position < self.duration - 90 && self.position < self.duration * 0.9) {
@@ -436,9 +491,7 @@ final class MPV {
                             // ahead"): a file that broke after it started, ended before it ever showed (a resume point past its
                             // end) or stopped long before its end never lets mpv go on to the next episode — it stops with its
                             // error and the page plays another file of THIS episode from the same second
-                            self.halted = true
-                            self.command(["stop"])
-                            DispatchQueue.main.async { self.delegate?.mpvEnded(error: true) }
+                            self.giveUp()
                         }
                     }
                 case MPV_EVENT_SHUTDOWN:

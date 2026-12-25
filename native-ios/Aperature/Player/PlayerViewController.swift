@@ -976,6 +976,7 @@ final class PlayerViewController: UIViewController, MPVDelegate {
         audioChecked = false
         spinner.startAnimating()
     }
+    func mpvBusy() { if !finished { note("This file's server is busy. Trying again in a moment") } }
     private var errorShown = false
     func mpvEnded(error: Bool) {
         // v1.0.71 (iOS): not after closing (an event still on its way presented an alert on a closing player), and one
